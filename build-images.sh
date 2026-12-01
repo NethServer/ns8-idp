@@ -51,7 +51,7 @@ buildah config --entrypoint=/ \
     --label="org.nethserver.authorizations=traefik@node:routeadm samba@any:domadm openldap@any:domadm cluster:accountconsumer" \
     --label="org.nethserver.tcp-ports-demand=1" \
     --label="org.nethserver.rootfull=0" \
-    --label="org.nethserver.images=${repobase}/idp-keycloak:${IMAGETAG:-latest} docker.io/library/postgres:18.6-trixie" \
+    --label="org.nethserver.images=${repobase}/idp-keycloak:${IMAGETAG:-latest} docker.io/library/postgres:19.0-trixie" \
     "${container}"
 # Commit the image
 buildah commit "${container}" "${repobase}/${reponame}"
