@@ -138,6 +138,23 @@ api("PUT", "/v2/actions/executions", {
 })
 log(f"Webhook target: {webhook['target_id']}")
 
+# Complete the profile of IdP users before Login V2 decides between
+# automatic creation and its registration form
+if not webhook.get("intent_target_id"):
+    target = api("POST", "/v2/actions/targets", {
+        "name": "ns8-intent",
+        "restCall": {"interruptOnError": True},
+        "endpoint": f"http://127.0.0.1:{os.environ['IDP_WEBHOOK_PORT']}/intent",
+        "timeout": "10s",
+    })
+    webhook.update(intent_target_id=target["id"], intent_signing_key=target["signingKey"])
+    update(lambda d: d.update(webhook=webhook))
+api("PUT", "/v2/actions/executions", {
+    "condition": {"response": {"method": "/zitadel.user.v2.UserService/RetrieveIdentityProviderIntent"}},
+    "targets": [webhook["intent_target_id"]],
+})
+log(f"Intent target: {webhook['intent_target_id']}")
+
 # Test OIDC application, to start a login in the organization. The
 # redirect URI is a missing page of the idp host: the code in the
 # address bar is enough for the test.

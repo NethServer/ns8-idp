@@ -143,6 +143,55 @@ def provision(request, settings):
     return request
 
 
+def find_value(data, key):
+    """Return the first non-empty string value of key in nested data."""
+    if isinstance(data, dict):
+        if isinstance(data.get(key), str) and data[key].strip():
+            return data[key].strip()
+        children = data.values()
+    elif isinstance(data, list):
+        children = data
+    else:
+        return ""
+    for child in children:
+        value = find_value(child, key)
+        if value:
+            return value
+    return ""
+
+
+def complete_profile(response):
+    """Response execution on RetrieveIdentityProviderIntent. If the user
+    proposed for creation lacks the first or last name, Login V2 shows a
+    registration form, whose user is created without the IdP link and
+    needs allowRegister. Fill the missing names from the IdP display
+    name, or the user name, so Login V2 creates the user with CreateUser
+    and its IdP link."""
+    profiles = []
+    # user_action is a oneof: protojson has no wrapper object for it
+    create_user = response.get("createUser")
+    if create_user:
+        profiles.append(create_user.setdefault("human", {}).setdefault("profile", {}))
+    if response.get("addHumanUser"):
+        profiles.append(response["addHumanUser"].setdefault("profile", {}))
+    if not profiles:
+        return response
+    info = response.get("idpInformation") or {}
+    raw = info.get("rawInformation") or {}
+    upn = info.get("userName") or find_value(raw, "userPrincipalName")
+    display = (find_value(raw, "displayName") or upn.split("@", 1)[0]).strip()
+    given_default, _, family_default = display.partition(" ")
+    for profile in profiles:
+        missing = [k for k in ("givenName", "familyName") if not (profile.get(k) or "").strip()]
+        if not missing:
+            continue
+        profile["givenName"] = (profile.get("givenName") or "").strip() or given_default
+        profile["familyName"] = (profile.get("familyName") or "").strip() or family_default or given_default
+        profile.setdefault("displayName", display)
+        log(f"Completed the profile of IdP user {info.get('userId')}: {', '.join(missing)} from {display!r}")
+    return response
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
 
     def reply(self, status, payload):
@@ -157,14 +206,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         settings = zitadel.load_secrets()
         try:
-            if self.path != "/createuser":
+            targets = {"/createuser": "signing_key", "/intent": "intent_signing_key"}
+            if self.path not in targets:
                 raise Refused(404, "unknown path")
-            key = settings.get("webhook", {}).get("signing_key")
+            key = settings.get("webhook", {}).get(targets[self.path])
             if not key:
                 raise Refused(503, "signing key not configured")
             check_signature(self.headers.get("ZITADEL-Signature") or self.headers.get("X-ZITADEL-Signature") or "",
                 body, key)
             context = json.loads(body)
+            if self.path == "/intent":
+                # The response holds the IdP tokens: log key names only
+                response = context.get("response") or {}
+                log(f"{context.get('fullMethod')} response keys={sorted(response)}"
+                    f" rawInformation keys={sorted((response.get('idpInformation') or {}).get('rawInformation') or {})}")
+                self.reply(200, complete_profile(response))
+                return
             log(f"{context.get('fullMethod')} org={context.get('request', {}).get('organizationId')}"
                 f" idpLinks={json.dumps((context.get('request', {}).get('human') or {}).get('idpLinks'))}")
             self.reply(200, provision(context.get("request") or {}, settings))

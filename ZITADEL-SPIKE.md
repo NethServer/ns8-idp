@@ -36,10 +36,16 @@ by the module scripts) and `login-client` (Login V2).
 1. An application starts a login with the
    `urn:zitadel:iam:org:id:<org>` scope, so Login V2 shows the IdPs of
    the organization of the user domain.
-2. The user logs in with Entra ID. At the first login, Login V2 calls
+2. The user logs in with Entra ID. Login V2 retrieves the IdP intent: a
+   Response execution on
+   `zitadel.user.v2.UserService/RetrieveIdentityProviderIntent` calls
+   `idp-webhook`, which completes a missing first or last name of the
+   proposed user from the Entra display name. Otherwise Login V2 shows
+   its registration form instead of creating the user (see Findings).
+3. At the first login, Login V2 calls
    `zitadel.user.v2.UserService/CreateUser` with an IdP link (IdP ID,
    Entra `oid`, UPN).
-3. An Actions v2 `restCall` request execution on that method calls
+4. An Actions v2 `restCall` request execution on that method calls
    `idp-webhook` before ZITADEL creates the user. The webhook:
    - maps the organization to its user domain;
    - finds the account by the federated account marker of
@@ -50,7 +56,7 @@ by the module scripts) and `login-client` (Login V2).
      (`idp1-svc`, member of Domain Admins);
    - refuses an existing account without the marker of the user;
    - returns the request with the user name of the account.
-4. ZITADEL creates the user, with the user domain user name. Any webhook
+5. ZITADEL creates the user, with the user domain user name. Any webhook
    error blocks the user creation (`interruptOnError`).
 
 Only Login V2 creates users through the API: Login V1 creates them
@@ -71,6 +77,25 @@ of a test OIDC application of the organization.
 
 Verified on cluster rl1+rl2 (core 3.26.1-dev.2, Samba AD `ad1.test`):
 
+- **Entra ID federation creates the user domain account**: a first
+  browser login of an Entra ID user unknown to NS8 (UPN
+  `e.u1@<tenant>.onmicrosoft.com`) created `e.u1@ad1.test` with display
+  name, mail and the `entra` marker, then the ZITADEL user `e.u1` with
+  its Entra link, in about 3 seconds, before the authorization code was
+  issued.
+- **Missing names break the automatic creation.** Graph `/me` returns
+  only `displayName`, `id`, `mail` and `userPrincipalName` for a user
+  without first and last name. Login V2 then shows a "Complete your
+  data" form, whose save creates the user with `AddHumanUser` (user name
+  = the typed email, no IdP link) and then `AddIDPLink`: the CreateUser
+  execution does not run, and the save requires `allowRegister`, which
+  also enables password self-registration. Saving failed with
+  `register.errors.registerNotAllowed`. The Response execution on
+  `RetrieveIdentityProviderIntent` avoids the form. In protojson the
+  proposed user is the top-level `createUser` key (a oneof), next to the
+  deprecated `addHumanUser`; Login V2 reads `createUser` first.
+- The IdP has `emailVerified: true`, so the Entra `mail` is trusted
+  without verification, as the email claim of Keycloak was.
 - **Synchronous account creation works**, tested by calling CreateUser
   with an IdP link, as Login V2 does. The webhook created
   `john.spike@ad1.test` with `add-user` (UPN, display name, mail) and
@@ -97,6 +122,6 @@ Verified on cluster rl1+rl2 (core 3.26.1-dev.2, Samba AD `ad1.test`):
 - Resident memory after start: ZITADEL 145 MB, Login V2 173 MB,
   PostgreSQL 95 MB.
 
-To do: the real Entra ID login in a browser, the denial of password
+To do: the denial of password
 logins to federated accounts, the `ldap_uuid` claim, the mail audience,
 and native accounts through an LDAP IdP.
