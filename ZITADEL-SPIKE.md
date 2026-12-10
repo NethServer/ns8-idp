@@ -274,5 +274,52 @@ application) and `no_org_scope`.
 - NS8 OpenLDAP `add-user` stores `cn` and `sn` with a trailing newline
   (`cn: Alice\n`, `sn: " Ldap2\n"`), unrelated to this spike.
 
+## Resource usage compared with Keycloak
+
+ZITADEL `idp1` on rl1, and the Keycloak module from `main` as `idp2`
+on rl2, with realms for `ad1.test` and `ldap2.test`. Both hosts have
+1.7 GB of RAM, PostgreSQL 18.6 and no memory limits. Measured on
+2026-12-10.
+
+| | ZITADEL (idp1) | Keycloak (idp2) |
+|---|---|---|
+| Images (without PostgreSQL, 464 MB) | 183 + 233 MB (API + Login V2) | 484 MB |
+| Database size | 39 MB | 36 MB |
+| Restart until OIDC discovery answers | 6.0 s (login UI 8.3 s) | 19.8 s |
+| Memory, main processes, after the logins | ZITADEL 202 MB, Login V2 124 MB, webhook 27 MB | Java 495 MB |
+| Memory, container cgroups, after the logins | 127 + 91 + 87 (PostgreSQL) MB | 495 + 69 (PostgreSQL) MB |
+| Logins | 20/20, about 600 ms each | 50/50, 115 ms each |
+
+- The logins are not the same flow. Keycloak: one password grant of
+  the realm `admin-cli` client, with the LDAP bind. ZITADEL has no
+  password grant: `zitadel-spike-login` runs the whole flow (authorize,
+  LDAP intent, session, callback, token exchange, userinfo, with the
+  claims webhook and its LDAP lookups). Its 1033 ms per run include
+  438 ms of `runagent` and Python startup.
+- The Keycloak JVM has no heap limit: its default heap can grow to a
+  large share of the host memory under load. ZITADEL memory is lower
+  and depends less on the load, but Login V2 (Next.js) grows when the
+  browser pages are used (173 MB seen after the browser tests).
+- The spike started `idp1` from the Keycloak module image, so its
+  storage also holds the unused `idp-keycloak` image (484 MB).
+- Overall: ZITADEL needs roughly half the memory of Keycloak and
+  starts three times faster, with images of a similar size.
+
+## Summary
+
+| Step | Result |
+|---|---|
+| 1. Entra ID federation creates the account in the user domain | works, through an execution on CreateUser and a webhook that writes to AD |
+| 2. `ldap_uuid` and `preferred_username`, native LDAP logins | works, through the LDAP IdP and a claims webhook with an LDAP lookup per token and userinfo |
+| 3. Mail audience and introspection | works, but restricting audiences needs a CreateCallback webhook |
+| 4. Isolation between user domains | needs the project check on every project; user names collide across domains, or `preferred_username` gets a `@domain` suffix |
+| 5. Resources | about half the memory of Keycloak, faster start |
+
+ZITADEL fits the NS8 contract only with a webhook service of the
+module on the login path (user creation, names, claims, audiences).
+The single issuer and the instance-wide user names are the main gaps
+for more than one user domain: one virtual instance per user domain,
+not tested, could close them.
+
 To do: the `ldap_uuid` claim of a federated user in a browser login,
-resource usage compared with Keycloak.
+virtual instances per user domain.
