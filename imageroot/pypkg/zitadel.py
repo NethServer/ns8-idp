@@ -28,26 +28,27 @@ class ApiError(Exception):
         self.body = body
 
 
-def admin_pat():
-    """Return the PAT of the IAM_OWNER machine user. At the first call it
-    is copied from the bootstrap volume, written by ZITADEL as another
-    user of the user namespace."""
-    if not os.path.exists(ADMIN_PAT_FILE):
+def admin_pat(name=ADMIN_PAT_FILE):
+    """Return the PAT of the IAM_OWNER machine user, or of another
+    machine user of the bootstrap volume, like login-client.pat. At the
+    first call it is copied from the volume, written by ZITADEL as
+    another user of the user namespace."""
+    if not os.path.exists(name):
         mountpoint = subprocess.run(["podman", "volume", "inspect", "bootstrap", "--format", "{{.Mountpoint}}"],
             check=True, capture_output=True, text=True).stdout.strip()
-        pat = subprocess.run(["podman", "unshare", "cat", f"{mountpoint}/admin.pat"],
+        pat = subprocess.run(["podman", "unshare", "cat", f"{mountpoint}/{name}"],
             check=True, capture_output=True, text=True).stdout.strip()
         old_umask = os.umask(0o077)
         try:
-            with agent.safe_open(ADMIN_PAT_FILE) as fp:
+            with agent.safe_open(name) as fp:
                 fp.write(pat)
         finally:
             os.umask(old_umask)
-    with open(ADMIN_PAT_FILE) as fp:
+    with open(name) as fp:
         return fp.read().strip()
 
 
-def api(method, path, body=None, org_id=None):
+def api(method, path, body=None, org_id=None, pat=ADMIN_PAT_FILE):
     """Call the ZITADEL REST API on the pod port, with the host name of
     the instance."""
     url = f"http://127.0.0.1:{os.environ['TCP_PORT']}{path}"
@@ -55,7 +56,7 @@ def api(method, path, body=None, org_id=None):
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Host", os.environ["IDP_HOSTNAME"])
     req.add_header("X-Forwarded-Proto", "https")
-    req.add_header("Authorization", f"Bearer {admin_pat()}")
+    req.add_header("Authorization", f"Bearer {admin_pat(pat)}")
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "application/json")
     if org_id:

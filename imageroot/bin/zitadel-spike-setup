@@ -121,6 +121,47 @@ if entra and not idp_id:
         d.setdefault("idps", {}).update({idp_id: "entra"})))
 log(f"Entra ID IdP: {idp_id}")
 
+# LDAP IdP of the native accounts of the user domain, through ldapproxy.
+# ZITADEL checks passwords with an LDAP bind as the user, and creates
+# the ZITADEL user at the first login. cluster-localnode is the node
+# address in the /etc/hosts of the containers.
+ldap_idp_id = zitadel.load_secrets()["domains"][domain].get("ldap_idp_id")
+if not ldap_idp_id:
+    import agent.ldapproxy
+    ldp = agent.ldapproxy.Ldapproxy().get_domain(domain)
+    agent.assert_exp(ldp["schema"] == "ad", "the spike maps only Active Directory attributes")
+    ldap_idp_id = api("POST", "/management/v1/idps/ldap", {
+        "name": f"{domain} accounts",
+        "servers": [f"ldap://cluster-localnode:{ldp['port']}"],
+        "startTls": False,
+        "baseDn": ldp["base_dn"],
+        "bindDn": ldp["bind_dn"],
+        "bindPassword": ldp["bind_password"],
+        "userBase": ldp["base_dn"],
+        "userObjectClasses": ["user"],
+        "userFilters": ["sAMAccountName"],
+        "timeout": "10s",
+        "attributes": {
+            "idAttribute": "objectGUID",
+            "firstNameAttribute": "givenName",
+            "lastNameAttribute": "sn",
+            "displayNameAttribute": "displayName",
+            "preferredUsernameAttribute": "sAMAccountName",
+            "emailAttribute": "mail",
+        },
+        "providerOptions": {
+            "isLinkingAllowed": False,
+            "isCreationAllowed": True,
+            "isAutoCreation": True,
+            "isAutoUpdate": True,
+        },
+    }, org_id=org_id)["id"]
+    api("POST", "/management/v1/policies/login/idps", {"idpId": ldap_idp_id, "ownerType": "IDP_OWNER_TYPE_ORG"},
+        org_id=org_id)
+    update(lambda d: (d["domains"][domain].update(ldap_idp_id=ldap_idp_id),
+        d.setdefault("idps", {}).update({ldap_idp_id: "ldap"})))
+log(f"LDAP IdP: {ldap_idp_id}")
+
 # Actions v2 target and execution, shared by all organizations
 webhook = zitadel.load_secrets().get("webhook", {})
 if not webhook.get("target_id"):
@@ -155,6 +196,23 @@ api("PUT", "/v2/actions/executions", {
 })
 log(f"Intent target: {webhook['intent_target_id']}")
 
+# The ldap_uuid claim, in the ID token, userinfo and JWT access tokens
+if not webhook.get("claims_target_id"):
+    target = api("POST", "/v2/actions/targets", {
+        "name": "ns8-claims",
+        "restCall": {"interruptOnError": True},
+        "endpoint": f"http://127.0.0.1:{os.environ['IDP_WEBHOOK_PORT']}/claims",
+        "timeout": "10s",
+    })
+    webhook.update(claims_target_id=target["id"], claims_signing_key=target["signingKey"])
+    update(lambda d: d.update(webhook=webhook))
+for function in ("preuserinfo", "preaccesstoken"):
+    api("PUT", "/v2/actions/executions", {
+        "condition": {"function": {"name": function}},
+        "targets": [webhook["claims_target_id"]],
+    })
+log(f"Claims target: {webhook['claims_target_id']}")
+
 # Test OIDC application, to start a login in the organization. The
 # redirect URI is a missing page of the idp host: the code in the
 # address bar is enough for the test.
@@ -185,6 +243,7 @@ query = urllib.parse.urlencode({
 json.dump({
     "org_id": org_id,
     "entra_idp_id": idp_id,
+    "ldap_idp_id": ldap_idp_id,
     "entra_redirect_uri": f"https://{host}/idps/callback",
     "authorize_url": f"https://{host}/oauth/v2/authorize?{query}",
 }, fp=sys.stdout, indent=1)

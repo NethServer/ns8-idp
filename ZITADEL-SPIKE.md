@@ -122,6 +122,60 @@ Verified on cluster rl1+rl2 (core 3.26.1-dev.2, Samba AD `ad1.test`):
 - Resident memory after start: ZITADEL 145 MB, Login V2 173 MB,
   PostgreSQL 95 MB.
 
-To do: the denial of password
-logins to federated accounts, the `ldap_uuid` claim, the mail audience,
-and native accounts through an LDAP IdP.
+## Native accounts and claims
+
+Native accounts of the user domain log in through an LDAP IdP of the
+organization: ZITADEL binds as the user to ldapproxy, at
+`ldap://cluster-localnode:<port>`, and creates the ZITADEL user at the
+first login. The IdP binds with the read-only ldapproxy credentials and
+maps `sAMAccountName` (user name), `objectGUID` (ID), `displayName`,
+`givenName`, `sn` and `mail`. The webhook handles its users at
+CreateUser: it never creates accounts, it sets the user name, and it
+refuses hidden users and federated accounts.
+
+The `ldap_uuid` claim comes from a function execution on `preuserinfo`
+and `preaccesstoken`: the webhook reads the `objectGUID` of the account
+(`entryUUID` for OpenLDAP) through ldapproxy and appends it, uppercase
+for AD. ZITADEL cannot map an LDAP attribute to a claim by
+configuration.
+
+`zitadel-spike-login` runs the code flow of the test application for a
+native account without a browser (IdP intent, CreateUser, session, auth
+request callback with the login-client PAT, code exchange), and prints
+the token claims:
+
+    runagent -m idp1 zitadel-spike-login <<'EOF'
+    {"domain": "ad1.test", "username": "alice", "password": "..."}
+    EOF
+
+Results:
+
+- **Claims match the user domain**: for `alice`, the ID token,
+  userinfo and the JWT access token carry `ldap_uuid`
+  `BE714432-2F71-4520-9602-66AB9F99AC1D`, the AD `objectGUID` in
+  uppercase as Nextcloud expects; `preferred_username` is `alice`.
+- Native AD accounts have no `givenName` and `sn` either: the intent
+  execution completes their names, otherwise Login V2 shows its
+  registration form to them too.
+- **Password policy applies**: a wrong password and a locked account
+  fail the LDAP bind, and so the login.
+- **Hidden users are refused only by the webhook**: the LDAP IdP has no
+  filter for them, and `ldapservice` (the ldapproxy bind account) bound
+  successfully; the webhook refused its user creation.
+- **Federated accounts cannot log in with an LDAP password**: with a
+  password set by the administrator, `e.u1` passed the LDAP bind, and
+  the webhook refused the user creation because of the `entra` marker.
+  This is the equivalent of the Keycloak password denial, at the first
+  LDAP login only.
+- ZITADEL encodes a binary LDAP ID attribute (`objectGUID`) in base64,
+  but returns it as is when the bytes happen to be valid UTF-8: the link
+  ID is stable, but its format is not uniform.
+- Each token costs LDAP lookups: one for `preaccesstoken`, one for each
+  `preuserinfo` (ID token and userinfo).
+- The token audience holds the client ID and the project ID.
+- Finalizing an auth request with a session needs the login-client
+  role: the IAM_OWNER machine user gets "No matching permissions".
+
+To do: the `ldap_uuid` claim of a federated user in a browser login,
+the mail audience and introspection, the isolation between user domain
+organizations, OpenLDAP domains.

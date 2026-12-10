@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+import uuid
 
 import agent
 import agent.ldapproxy
@@ -106,6 +107,28 @@ def provision(request, settings):
         raise Refused(422, "the IdP link has no user ID or user name")
     account = settings["domains"][domain]["service_account"]
     conn, base_dn = connect(domain, account)
+    if alias == "ldap":
+        # A native account of the user domain, authenticated by ZITADEL
+        # with an LDAP bind: never create it. The link user name is the
+        # sAMAccountName.
+        try:
+            entry = find_one(conn, base_dn,
+                f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(upn)}))")
+        finally:
+            conn.unbind()
+        if not entry:
+            raise Refused(404, f"account {upn}@{domain} not found")
+        # The LDAP IdP of ZITADEL cannot filter the hidden users of the
+        # user domain, like the ldapproxy bind account
+        hidden = agent.ldapproxy.Ldapproxy().get_domain(domain).get("hidden_users", [])
+        if str(entry.sAMAccountName).lower() in [h.lower() for h in hidden]:
+            raise Refused(403, f"account {upn}@{domain} is hidden")
+        if str(entry.employeeType or ""):
+            # Federated accounts log in only through their IdP
+            raise Refused(403, f"account {upn}@{domain} is a {entry.employeeType} account")
+        request["username"] = str(entry.sAMAccountName)
+        log(f"LDAP user {request['username']}@{domain} created in ZITADEL")
+        return request
     try:
         marker_filter = ("(&(objectClass=user)(objectCategory=person)"
             f"(employeeType={escape_filter_chars(alias)})(employeeNumber={escape_filter_chars(external_id)}))")
@@ -192,6 +215,39 @@ def complete_profile(response):
     return response
 
 
+def ldap_uuid_claims(context, settings):
+    """Function execution preuserinfo/preaccesstoken: add the ldap_uuid
+    claim, the LDAP account key that Nextcloud uses as user ID. For AD
+    it is the objectGUID string in uppercase."""
+    domain = settings.get("orgs", {}).get((context.get("org") or {}).get("id", ""))
+    username = (context.get("userinfo") or {}).get("preferred_username", "")
+    if not domain or not username:
+        return {}
+    ldp = agent.ldapproxy.Ldapproxy().get_domain(domain)
+    conn = ldap3.Connection(ldap3.Server(ldp["host"], port=int(ldp["port"]), get_info=ldap3.NONE),
+        user=ldp["bind_dn"], password=ldp["bind_password"], auto_bind=True, raise_exceptions=True)
+    try:
+        if ldp["schema"] == "ad":
+            ldap_filter, attribute = f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(username)}))", "objectGUID"
+        else:
+            ldap_filter, attribute = f"(&(objectClass=posixAccount)(uid={escape_filter_chars(username)}))", "entryUUID"
+        conn.search(ldp["base_dn"], ldap_filter, attributes=[attribute])
+        if len(conn.entries) != 1:
+            raise Refused(404, f"account {username}@{domain} not found")
+        raw = conn.entries[0][attribute].raw_values[0]
+    finally:
+        conn.unbind()
+    if ldp["schema"] == "ad":
+        # objectGUID is binary, in the little-endian GUID layout. Nextcloud
+        # uses its uppercase string as user ID.
+        value = str(uuid.UUID(bytes_le=raw)).upper()
+    else:
+        value = raw.decode()
+    log(f"{context.get('function')}: ldap_uuid of {username}@{domain} for client"
+        f" {(context.get('application') or {}).get('client_id')}")
+    return {"append_claims": [{"key": "ldap_uuid", "value": value}]}
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
 
     def reply(self, status, payload):
@@ -206,7 +262,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         settings = zitadel.load_secrets()
         try:
-            targets = {"/createuser": "signing_key", "/intent": "intent_signing_key"}
+            targets = {"/createuser": "signing_key", "/intent": "intent_signing_key",
+                "/claims": "claims_signing_key"}
             if self.path not in targets:
                 raise Refused(404, "unknown path")
             key = settings.get("webhook", {}).get(targets[self.path])
@@ -215,6 +272,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             check_signature(self.headers.get("ZITADEL-Signature") or self.headers.get("X-ZITADEL-Signature") or "",
                 body, key)
             context = json.loads(body)
+            if self.path == "/claims":
+                self.reply(200, ldap_uuid_claims(context, settings))
+                return
             if self.path == "/intent":
                 # The response holds the IdP tokens: log key names only
                 response = context.get("response") or {}

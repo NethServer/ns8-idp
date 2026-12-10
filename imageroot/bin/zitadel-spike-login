@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Spike: run an OIDC code flow of the test application for a native
+# account of the user domain, without a browser, and print the token
+# claims. It does what Login V2 does with an LDAP IdP: IdP intent,
+# CreateUser at the first login, session, auth request callback.
+#
+#   runagent -m idp1 zitadel-spike-login <<'EOF'
+#   {"domain": "ad1.test", "username": "alice", "password": "..."}
+#   EOF
+
+import base64
+import http.client
+import json
+import os
+import sys
+import urllib.parse
+
+sys.path.insert(0, os.path.expanduser("~/.config/pypkg"))
+import zitadel
+from zitadel import api
+
+request = json.load(sys.stdin)
+domain = request["domain"]
+host = os.environ["IDP_HOSTNAME"]
+settings = zitadel.load_secrets()["domains"][domain]
+app = settings["test_app"]
+org_id = settings["org_id"]
+redirect_uri = f"https://{host}/spike-callback"
+
+
+def http_call(method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", int(os.environ["TCP_PORT"]), timeout=30)
+    conn.request(method, path, body=body, headers={"Host": host, "X-Forwarded-Proto": "https", **(headers or {})})
+    resp = conn.getresponse()
+    return resp.status, resp.getheader("Location"), resp.read()
+
+
+def claims(jwt):
+    payload = jwt.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+
+def show(title, data, keys=("iss", "sub", "aud", "preferred_username", "ldap_uuid", "email", "name",
+        "urn:zitadel:iam:user:resourceowner:name")):
+    print(title, json.dumps({k: data[k] for k in keys if k in data}))
+
+
+# 1. Authorization request of the test application
+query = urllib.parse.urlencode({
+    "client_id": app["client_id"],
+    "redirect_uri": redirect_uri,
+    "response_type": "code",
+    "scope": f"openid profile email urn:zitadel:iam:org:id:{org_id}",
+    "state": "spike",
+})
+status, location, _ = http_call("GET", f"/oauth/v2/authorize?{query}")
+auth_request_id = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)["authRequest"][0]
+
+# 2. LDAP login through the IdP intent, as Login V2 does
+intent = api("POST", "/v2/idp_intents", {
+    "idpId": settings["ldap_idp_id"],
+    "ldap": {"username": request["username"], "password": request["password"]},
+})["idpIntent"]
+retrieved = api("POST", f"/v2/idp_intents/{intent['idpIntentId']}", {"idpIntentToken": intent["idpIntentToken"]})
+user_id = intent.get("userId") or retrieved.get("userId")
+if not user_id:
+    # 3. First login: create the ZITADEL user from the proposed one
+    create = retrieved["createUser"]
+    create["organizationId"] = org_id
+    user_id = api("POST", "/v2/users/new", create)["id"]
+    print("created ZITADEL user", user_id)
+
+# 4. Session, auth request callback, code exchange
+session = api("POST", "/v2/sessions", {"checks": {
+    "user": {"userId": user_id},
+    "idpIntent": {"idpIntentId": intent["idpIntentId"], "idpIntentToken": intent["idpIntentToken"]},
+}})
+# Only the login client may finalize auth requests
+callback = api("POST", f"/v2/oidc/auth_requests/{auth_request_id}", {
+    "session": {"sessionId": session["sessionId"], "sessionToken": session["sessionToken"]},
+}, pat="login-client.pat")["callbackUrl"]
+code = urllib.parse.parse_qs(urllib.parse.urlparse(callback).query)["code"][0]
+basic = base64.b64encode(f"{app['client_id']}:{app['client_secret']}".encode()).decode()
+status, _, body = http_call("POST", "/oauth/v2/token", urllib.parse.urlencode({
+    "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri,
+}), {"Authorization": f"Basic {basic}", "Content-Type": "application/x-www-form-urlencoded"})
+tokens = json.loads(body)
+if status != 200:
+    sys.exit(f"token request failed: {status} {tokens}")
+
+show("id_token", claims(tokens["id_token"]))
+show("access_token", claims(tokens["access_token"]))
+status, _, body = http_call("GET", "/oidc/v1/userinfo", headers={"Authorization": f"Bearer {tokens['access_token']}"})
+show("userinfo", json.loads(body))
