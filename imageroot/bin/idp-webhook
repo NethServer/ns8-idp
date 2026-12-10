@@ -105,30 +105,36 @@ def provision(request, settings):
     upn = link.get("userName") or request.get("username") or human.get("email", {}).get("email", "")
     if not external_id or not upn:
         raise Refused(422, "the IdP link has no user ID or user name")
-    account = settings["domains"][domain]["service_account"]
-    conn, base_dn = connect(domain, account)
     if alias == "ldap":
         # A native account of the user domain, authenticated by ZITADEL
         # with an LDAP bind: never create it. The link user name is the
-        # sAMAccountName.
+        # account user name (sAMAccountName or uid).
+        ldp = agent.ldapproxy.Ldapproxy().get_domain(domain)
+        name_attribute = "uid" if ldp["schema"] == "rfc2307" else "sAMAccountName"
+        object_class = "posixAccount" if ldp["schema"] == "rfc2307" else "user"
+        conn = ldap3.Connection(ldap3.Server(ldp["host"], port=int(ldp["port"]), get_info=ldap3.NONE),
+            user=ldp["bind_dn"], password=ldp["bind_password"], auto_bind=True, raise_exceptions=True)
         try:
-            entry = find_one(conn, base_dn,
-                f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(upn)}))")
+            conn.search(ldp["base_dn"], f"(&(objectClass={object_class})({name_attribute}={escape_filter_chars(upn)}))",
+                attributes=[name_attribute, "employeeType"])
+            entry = conn.entries[0] if len(conn.entries) == 1 else None
         finally:
             conn.unbind()
         if not entry:
             raise Refused(404, f"account {upn}@{domain} not found")
+        user = str(entry[name_attribute])
         # The LDAP IdP of ZITADEL cannot filter the hidden users of the
         # user domain, like the ldapproxy bind account
-        hidden = agent.ldapproxy.Ldapproxy().get_domain(domain).get("hidden_users", [])
-        if str(entry.sAMAccountName).lower() in [h.lower() for h in hidden]:
+        if user.lower() in [h.lower() for h in ldp.get("hidden_users", [])]:
             raise Refused(403, f"account {upn}@{domain} is hidden")
-        if str(entry.employeeType or ""):
+        if entry.employeeType.values:
             # Federated accounts log in only through their IdP
             raise Refused(403, f"account {upn}@{domain} is a {entry.employeeType} account")
-        request["username"] = str(entry.sAMAccountName)
-        log(f"LDAP user {request['username']}@{domain} created in ZITADEL")
+        request["username"] = user
+        log(f"LDAP user {user}@{domain} created in ZITADEL")
         return request
+    account = settings["domains"][domain]["service_account"]
+    conn, base_dn = connect(domain, account)
     try:
         marker_filter = ("(&(objectClass=user)(objectCategory=person)"
             f"(employeeType={escape_filter_chars(alias)})(employeeNumber={escape_filter_chars(external_id)}))")
@@ -244,6 +250,8 @@ def ldap_uuid_claims(context, settings):
     username = (context.get("userinfo") or {}).get("preferred_username", "")
     if not domain or not username:
         return {}
+    # With org-suffixed login names, preferred_username is user@domain
+    username = username.removesuffix(f"@{domain}")
     ldp = agent.ldapproxy.Ldapproxy().get_domain(domain)
     conn = ldap3.Connection(ldap3.Server(ldp["host"], port=int(ldp["port"]), get_info=ldap3.NONE),
         user=ldp["bind_dn"], password=ldp["bind_password"], auto_bind=True, raise_exceptions=True)

@@ -28,12 +28,17 @@ from zitadel import api
 request = json.load(sys.stdin)
 domain = request["domain"]
 host = os.environ["IDP_HOSTNAME"]
+# "domain" is the user domain of the account, whose LDAP IdP checks the
+# password; "app_domain" (default: the same) owns the application.
 settings = zitadel.load_secrets()["domains"][domain]
+app_settings = zitadel.load_secrets()["domains"][request.get("app_domain", domain)]
 # "app": "test" (project ns8-spike, JWT access tokens) or "webmail"
 # (project ns8-mail, opaque access tokens)
-app = settings["mail"]["webmail_app"] if request.get("app") == "webmail" else settings["test_app"]
+app = app_settings["mail"]["webmail_app"] if request.get("app") == "webmail" else app_settings["test_app"]
 extra_scopes = request.get("extra_scopes", [])
 org_id = settings["org_id"]
+app_org_id = app_settings["org_id"]
+org_scope = [] if request.get("no_org_scope") else [f"urn:zitadel:iam:org:id:{app_org_id}"]
 redirect_uri = f"https://{host}/spike-callback"
 
 
@@ -59,7 +64,7 @@ query = urllib.parse.urlencode({
     "client_id": app["client_id"],
     "redirect_uri": redirect_uri,
     "response_type": "code",
-    "scope": " ".join([f"openid profile email urn:zitadel:iam:org:id:{org_id}", *extra_scopes]),
+    "scope": " ".join(["openid profile email", *org_scope, *extra_scopes]),
     "state": "spike",
 })
 status, location, _ = http_call("GET", f"/oauth/v2/authorize?{query}")
@@ -108,7 +113,7 @@ show("userinfo", json.loads(body))
 if request.get("introspect"):
     # Introspect the access token as the mail server (Dovecot) does,
     # with the credentials of the mail introspection client
-    mail = settings["mail"]["introspection"]
+    mail = app_settings["mail"]["introspection"]
     basic = base64.b64encode(f"{mail['client_id']}:{mail['client_secret']}".encode()).decode()
     status, _, body = http_call("POST", "/oauth/v2/introspect", urllib.parse.urlencode({
         "token": tokens["access_token"],

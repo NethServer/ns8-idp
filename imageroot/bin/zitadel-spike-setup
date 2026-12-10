@@ -52,10 +52,12 @@ def update(fn):
 settings = zitadel.load_secrets()
 domain_settings = settings.get("domains", {}).get(domain, {})
 
-# The idp reads the user domain through ldapproxy, and writes the
-# marker of federated accounts with its service account
-agent.bind_user_domains([domain])
-zitadel.ensure_service_account(domain)
+# The idp reads the user domains through ldapproxy: the binding is
+# replaced as a whole, so it lists every configured domain. Federated
+# accounts are written with the service account of the domain.
+agent.bind_user_domains(sorted(set(settings.get("domains", {})) | {domain}))
+if entra or domain_settings.get("service_account"):
+    zitadel.ensure_service_account(domain)
 
 # Organization of the user domain
 org_id = domain_settings.get("org_id")
@@ -129,7 +131,26 @@ ldap_idp_id = zitadel.load_secrets()["domains"][domain].get("ldap_idp_id")
 if not ldap_idp_id:
     import agent.ldapproxy
     ldp = agent.ldapproxy.Ldapproxy().get_domain(domain)
-    agent.assert_exp(ldp["schema"] == "ad", "the spike maps only Active Directory attributes")
+    if ldp["schema"] == "ad":
+        object_classes, user_filters = ["user"], ["sAMAccountName"]
+        attributes = {
+            "idAttribute": "objectGUID",
+            "firstNameAttribute": "givenName",
+            "lastNameAttribute": "sn",
+            "displayNameAttribute": "displayName",
+            "preferredUsernameAttribute": "sAMAccountName",
+            "emailAttribute": "mail",
+        }
+    else:
+        # NS8 OpenLDAP accounts have no givenName, and cn/sn split the
+        # display name: the intent execution completes the names
+        object_classes, user_filters = ["posixAccount"], ["uid"]
+        attributes = {
+            "idAttribute": "entryUUID",
+            "displayNameAttribute": "displayName",
+            "preferredUsernameAttribute": "uid",
+            "emailAttribute": "mail",
+        }
     ldap_idp_id = api("POST", "/management/v1/idps/ldap", {
         "name": f"{domain} accounts",
         "servers": [f"ldap://cluster-localnode:{ldp['port']}"],
@@ -138,17 +159,10 @@ if not ldap_idp_id:
         "bindDn": ldp["bind_dn"],
         "bindPassword": ldp["bind_password"],
         "userBase": ldp["base_dn"],
-        "userObjectClasses": ["user"],
-        "userFilters": ["sAMAccountName"],
+        "userObjectClasses": object_classes,
+        "userFilters": user_filters,
         "timeout": "10s",
-        "attributes": {
-            "idAttribute": "objectGUID",
-            "firstNameAttribute": "givenName",
-            "lastNameAttribute": "sn",
-            "displayNameAttribute": "displayName",
-            "preferredUsernameAttribute": "sAMAccountName",
-            "emailAttribute": "mail",
-        },
+        "attributes": attributes,
         "providerOptions": {
             "isLinkingAllowed": False,
             "isCreationAllowed": True,
@@ -277,6 +291,18 @@ if not mail:
     }
     update(lambda d: d["domains"][domain].update(mail=mail))
 log(f"Mail project: {mail['project_id']}")
+
+# Isolation of the user domain organizations: by default a user of any
+# organization can log in to the apps of any project, unless the client
+# asks for the organization scope. The project check admits only the
+# users of the organizations that own the project, or have a grant.
+for project_id, name in ((app["project_id"], "ns8-spike"), (mail["project_id"], "ns8-mail")):
+    try:
+        api("PUT", f"/management/v1/projects/{project_id}", {"name": name, "hasProjectCheck": True}, org_id=org_id)
+    except ApiError as ex:
+        # "No changes" when the check is already set
+        if ex.status != 412 and "No changes" not in ex.body:
+            raise
 
 query = urllib.parse.urlencode({
     "client_id": app["client_id"],

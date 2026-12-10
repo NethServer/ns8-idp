@@ -227,5 +227,52 @@ Dovecot, and introspects the access token.
 - Not tested with a real Dovecot: the mail module with OIDC is on its
   `feat-8080` branch.
 
+## Isolation between user domains
+
+A second user domain, OpenLDAP `ldap2.test` with `alice` (same name as
+`alice@ad1.test`) and `bob`, has its own organization, LDAP IdP
+(`uid`, `entryUUID`, `displayName`, `mail`) and projects. ZITADEL has
+one issuer for every organization, so the isolation that Keycloak gets
+from one realm per user domain must come from ZITADEL settings.
+`zitadel-spike-login` takes `app_domain` (the organization of the
+application) and `no_org_scope`.
+
+| Test | Result |
+|---|---|
+| `bob@ldap2` to the ldap2 app | works, `ldap_uuid` is the `entryUUID` (OpenLDAP works) |
+| `bob@ldap2` to the ad1 app, with the ad1 org scope | refused: "User is no member of the required organization" |
+| `bob@ldap2` to the ad1 app, **without** org scope | **token issued**: `preferred_username` `bob` for an ad1 app |
+| same, with the project check on the ad1 project | refused: `Errors.User.ProjectRequired` |
+| `alice@ad1` to the ldap2 app, project check | refused |
+| `alice@ad1` to the ad1 app, project check | works |
+| `alice@ldap2`, first login, plain login names | refused: "User already exists" |
+| `alice@ldap2`, login names suffixed in ldap2 | works, `preferred_username` `alice@ldap2.test` |
+
+- **Without the project check, any user of the instance can log in to
+  any application.** The organization scope restricts the login, but
+  the client chooses whether to send it. The provider must enable the
+  project check (`hasProjectCheck`, "check for project on
+  authentication") on every project it creates: `zitadel-spike-setup`
+  does it now. Otherwise an application that matches users by name
+  would log in `bob@ldap2` as the `bob` of its own domain.
+- **Plain login names collide across user domains.** With
+  `userLoginMustBeDomain: false`, needed for a plain
+  `preferred_username`, user names are unique in the whole instance:
+  the second `alice` cannot be created. With suffixed login names (the
+  organization primary domain set to the user domain name), user names
+  are unique per organization, but `preferred_username` becomes
+  `user@domain`, and `append_claims` cannot replace it. That breaks the
+  contract rule "`preferred_username` is the user name in the user
+  domain": Dovecot can strip the domain (`%n`), but Roundcube appends
+  the mail domain to it. Plain names fit a single user domain only.
+- The webhook strips `@<domain>` from `preferred_username` before the
+  LDAP lookup of `ldap_uuid`.
+- Right after CreateUser, the session API answered "User could not be
+  found" once: the projections of ZITADEL lag behind the write.
+- Not tested: one ZITADEL virtual instance per user domain, which would
+  give each user domain its own issuer, host name and user name space.
+- NS8 OpenLDAP `add-user` stores `cn` and `sn` with a trailing newline
+  (`cn: Alice\n`, `sn: " Ldap2\n"`), unrelated to this spike.
+
 To do: the `ldap_uuid` claim of a federated user in a browser login,
-the isolation between user domain organizations, OpenLDAP domains.
+resource usage compared with Keycloak.
