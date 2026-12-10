@@ -5,10 +5,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-# Route the whole host name to Keycloak. If the Let's Encrypt
-# certificate is not obtained, the action fails with the Traefik error
-# and Traefik keeps the previous route: the next steps save the new
-# settings only after the route is set.
+# Route the host name to ZITADEL, and its /ui/v2/login path to Login V2.
+# ZITADEL serves gRPC and Connect on the same port, so Traefik talks
+# HTTP/2 without TLS (h2c) to it. If the Let's Encrypt certificate is not
+# obtained, the action fails with the Traefik error and Traefik keeps
+# the previous route: the next steps save the new settings only after
+# the route is set.
 
 import json
 import os
@@ -17,13 +19,26 @@ import sys
 import agent
 
 request = json.load(sys.stdin)
+module_id = os.environ["MODULE_ID"]
+tcp_port = int(os.environ["TCP_PORT"])
 
 agent.set_route({
-    "instance": os.environ["MODULE_ID"],
-    "url": "http://127.0.0.1:" + os.environ["TCP_PORT"],
+    "instance": module_id,
+    "url": f"h2c://127.0.0.1:{tcp_port}",
     "host": request["host"],
     "http2https": True,
     "lets_encrypt": request.get("lets_encrypt", False),
     "lets_encrypt_check": True,
     "lets_encrypt_cleanup": True,
+})
+
+# Spike: the module has one TCP port; Login V2 and the webhook use the
+# next free ports above it.
+agent.set_route({
+    "instance": f"{module_id}-login",
+    "url": f"http://127.0.0.1:{tcp_port + 100}",
+    "host": request["host"],
+    "path": "/ui/v2/login",
+    "http2https": True,
+    "lets_encrypt": False,
 })

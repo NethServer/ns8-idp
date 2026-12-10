@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Spike: configure ZITADEL for the Entra ID federation test of one user
+# domain. Run it as the module, with the input JSON on stdin:
+#
+#   runagent -m idp1 zitadel-spike-setup <<'EOF'
+#   {"domain": "ad1.test", "entra": {"tenant_id": "...", "client_id": "...", "client_secret": "..."}}
+#   EOF
+#
+# It is idempotent: the IDs of the created objects are kept in
+# state/zitadel.json. It creates:
+#
+# - the organization of the user domain, mapped to it for the webhook;
+# - the org login policy, with external IdPs allowed;
+# - the Entra ID IdP, with automatic user creation;
+# - the Actions v2 target (idp-webhook) and its execution on CreateUser;
+# - a test OIDC application, and prints its authorization URL.
+
+import json
+import os
+import sys
+import urllib.parse
+
+import agent
+
+sys.path.insert(0, os.path.expanduser("~/.config/pypkg"))
+import zitadel
+from zitadel import ApiError, api
+
+request = json.load(sys.stdin)
+domain = request["domain"]
+entra = request.get("entra")
+host = os.environ["IDP_HOSTNAME"]
+
+
+def log(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+def update(fn):
+    data = zitadel.load_secrets()
+    fn(data)
+    zitadel.save_secrets(data)
+    return data
+
+
+settings = zitadel.load_secrets()
+domain_settings = settings.get("domains", {}).get(domain, {})
+
+# The idp reads the user domain through ldapproxy, and writes the
+# marker of federated accounts with its service account
+agent.bind_user_domains([domain])
+zitadel.ensure_service_account(domain)
+
+# Organization of the user domain
+org_id = domain_settings.get("org_id")
+if not org_id:
+    found = api("POST", "/v2/organizations/_search", {
+        "queries": [{"nameQuery": {"name": domain, "method": "TEXT_QUERY_METHOD_EQUALS"}}],
+    }).get("result", [])
+    org_id = found[0]["id"] if found else api("POST", "/v2/organizations", {"name": domain})["organizationId"]
+    update(lambda d: (d.setdefault("domains", {}).setdefault(domain, {}).update(org_id=org_id),
+        d.setdefault("orgs", {}).update({org_id: domain})))
+log(f"Organization {domain}: {org_id}")
+
+# The user name of the tokens must be the plain user name, without the
+# organization domain suffix
+try:
+    api("POST", f"/admin/v1/orgs/{org_id}/policies/domain", {
+        "userLoginMustBeDomain": False,
+        "validateOrgDomains": False,
+        "smtpSenderAddressMatchesInstanceDomain": False,
+    })
+except ApiError as ex:
+    if ex.status != 409:
+        raise
+
+# Login policy of the organization: passwords and external IdPs
+try:
+    api("POST", "/management/v1/policies/login", {
+        "allowUsernamePassword": True,
+        "allowRegister": False,
+        "allowExternalIdp": True,
+        "forceMfa": False,
+        "passwordlessType": "PASSWORDLESS_TYPE_NOT_ALLOWED",
+        "hidePasswordReset": True,
+        "ignoreUnknownUsernames": False,
+        "allowDomainDiscovery": False,
+        "disableLoginWithEmail": True,
+        "disableLoginWithPhone": True,
+    }, org_id=org_id)
+except ApiError as ex:
+    if ex.status != 409:
+        raise
+
+# Entra ID IdP
+idp_id = zitadel.load_secrets()["domains"][domain].get("entra_idp_id")
+if entra and not idp_id:
+    idp_id = api("POST", "/management/v1/idps/azure", {
+        "name": "Microsoft Entra ID",
+        "clientId": entra["client_id"],
+        "clientSecret": entra["client_secret"],
+        "tenant": {"tenantId": entra["tenant_id"]},
+        "emailVerified": True,
+        "scopes": ["openid", "profile", "email", "User.Read"],
+        "providerOptions": {
+            "isLinkingAllowed": False,
+            "isCreationAllowed": True,
+            "isAutoCreation": True,
+            "isAutoUpdate": True,
+        },
+    }, org_id=org_id)["id"]
+    api("POST", "/management/v1/policies/login/idps", {"idpId": idp_id, "ownerType": "IDP_OWNER_TYPE_ORG"},
+        org_id=org_id)
+    update(lambda d: (d["domains"][domain].update(entra_idp_id=idp_id),
+        d.setdefault("idps", {}).update({idp_id: "entra"})))
+log(f"Entra ID IdP: {idp_id}")
+
+# Actions v2 target and execution, shared by all organizations
+webhook = zitadel.load_secrets().get("webhook", {})
+if not webhook.get("target_id"):
+    target = api("POST", "/v2/actions/targets", {
+        "name": "ns8-createuser",
+        "restCall": {"interruptOnError": True},
+        "endpoint": f"http://127.0.0.1:{os.environ['IDP_WEBHOOK_PORT']}/createuser",
+        "timeout": "30s",
+    })
+    webhook = {"target_id": target["id"], "signing_key": target["signingKey"]}
+    update(lambda d: d.update(webhook=webhook))
+api("PUT", "/v2/actions/executions", {
+    "condition": {"request": {"method": "/zitadel.user.v2.UserService/CreateUser"}},
+    "targets": [webhook["target_id"]],
+})
+log(f"Webhook target: {webhook['target_id']}")
+
+# Test OIDC application, to start a login in the organization. The
+# redirect URI is a missing page of the idp host: the code in the
+# address bar is enough for the test.
+app = zitadel.load_secrets()["domains"][domain].get("test_app")
+redirect_uri = f"https://{host}/spike-callback"
+if not app:
+    project_id = api("POST", "/management/v1/projects", {"name": "ns8-spike"}, org_id=org_id)["id"]
+    created = api("POST", f"/management/v1/projects/{project_id}/apps/oidc", {
+        "name": "spike-test",
+        "redirectUris": [redirect_uri],
+        "responseTypes": ["OIDC_RESPONSE_TYPE_CODE"],
+        "grantTypes": ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE"],
+        "appType": "OIDC_APP_TYPE_WEB",
+        "authMethodType": "OIDC_AUTH_METHOD_TYPE_BASIC",
+        "accessTokenType": "OIDC_TOKEN_TYPE_JWT",
+        "idTokenUserinfoAssertion": True,
+    }, org_id=org_id)
+    app = {"project_id": project_id, "client_id": created["clientId"], "client_secret": created.get("clientSecret")}
+    update(lambda d: d["domains"][domain].update(test_app=app))
+
+query = urllib.parse.urlencode({
+    "client_id": app["client_id"],
+    "redirect_uri": redirect_uri,
+    "response_type": "code",
+    "scope": f"openid profile email urn:zitadel:iam:org:id:{org_id}",
+    "state": "spike",
+})
+json.dump({
+    "org_id": org_id,
+    "entra_idp_id": idp_id,
+    "entra_redirect_uri": f"https://{host}/idps/callback",
+    "authorize_url": f"https://{host}/oauth/v2/authorize?{query}",
+}, fp=sys.stdout, indent=1)
+print()

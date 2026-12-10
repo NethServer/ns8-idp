@@ -1,0 +1,21 @@
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+#
+# Actions v2 target of ZITADEL: creates the user domain accounts of
+# federated users before ZITADEL creates them. It runs on the host, in
+# the module agent environment, because it runs tasks of the account
+# provider module.
+#
+[Unit]
+Description=IdP account provisioning webhook
+BindsTo=idp.service
+After=idp.service
+
+[Service]
+EnvironmentFile=%E/state/environment
+WorkingDirectory=%E/state
+Restart=always
+ExecStart=/usr/local/bin/runagent %E/bin/idp-webhook

@@ -1,0 +1,43 @@
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+#
+# ZITADEL Login V2 (Next.js). It calls the ZITADEL API inside the pod,
+# authenticated with the login-client PAT written by the first instance.
+# Login V2 creates the users of external IdPs through the CreateUser API:
+# unlike Login V1, that call runs the synchronous request executions of
+# Actions v2, used by idp-webhook.service.
+#
+[Unit]
+Description=ZITADEL Login V2
+BindsTo=idp.service
+After=idp.service zitadel.service
+
+[Service]
+Environment=PODMAN_SYSTEMD_UNIT=%n
+EnvironmentFile=%E/state/environment
+WorkingDirectory=%E/state
+Restart=always
+RestartSec=5
+ExecStartPre=/bin/rm -f %t/zitadel-login.ctr-id
+ExecStart=/usr/bin/podman run \
+    --detach \
+    --conmon-pidfile=%t/zitadel-login.pid \
+    --cidfile=%t/zitadel-login.ctr-id \
+    --cgroups=no-conmon \
+    --pod-id-file=%t/idp.pod-id \
+    --replace --name=%N \
+    --volume=bootstrap:/zitadel/bootstrap:ro,z \
+    --env=ZITADEL_API_URL=http://localhost:8080 \
+    --env=NEXT_PUBLIC_BASE_PATH=/ui/v2/login \
+    --env=ZITADEL_SERVICE_USER_TOKEN_FILE=/zitadel/bootstrap/login-client.pat \
+    --env=CUSTOM_REQUEST_HEADERS=Host:${IDP_HOSTNAME},X-Forwarded-Proto:https \
+    --env=PORT=3000 \
+    --env-file=./passwords.env \
+    ${ZITADEL_LOGIN_IMAGE}
+ExecStop=/usr/bin/podman stop --ignore --cidfile=%t/zitadel-login.ctr-id -t 10
+ExecStopPost=/usr/bin/podman rm --ignore -f --cidfile=%t/zitadel-login.ctr-id
+Type=forking
+PIDFile=%t/zitadel-login.pid

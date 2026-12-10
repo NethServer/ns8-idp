@@ -7,7 +7,7 @@
 Description=PostgreSQL server
 BindsTo=idp.service
 After=idp.service
-Before=keycloak-init.service keycloak.service
+Before=zitadel.service zitadel-login.service
 
 [Service]
 Environment=PODMAN_SYSTEMD_UNIT=%n
@@ -25,8 +25,8 @@ ExecStart=/usr/bin/podman run \
     --pod-id-file=%t/idp.pod-id \
     --replace --name=%N \
     --volume=pgdata:/var/lib/postgresql \
-    --env=POSTGRES_USER=keycloak \
-    --env=POSTGRES_DB=keycloak \
+    --env=POSTGRES_USER=zitadel \
+    --env=POSTGRES_DB=zitadel \
     --env-file=./passwords.env \
     ${POSTGRES_IMAGE} \
         postgres -c listen_addresses=127.0.0.1

@@ -13,4 +13,4 @@ set -e
 exec 1>&2
 
 # List every unit: restarting the pod alone does not restart its containers
-systemctl --user try-restart idp.service postgres.service keycloak.service
+systemctl --user try-restart idp.service postgres.service zitadel.service zitadel-login.service idp-webhook.service

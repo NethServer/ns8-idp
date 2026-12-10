@@ -4,13 +4,16 @@
 #
 
 #
-# The idp pod holds the network namespace shared by the Keycloak and
-# PostgreSQL containers. Only the Keycloak HTTP port is published.
+# The idp pod holds the network namespace shared by the ZITADEL, Login
+# V2 and PostgreSQL containers. It publishes the ZITADEL API port and
+# the Login V2 port on the host loopback interface. With "-T", pasta
+# forwards the pod loopback port of the webhook to the host, where
+# idp-webhook.service listens.
 #
 [Unit]
-Description=IdP pod (Keycloak and PostgreSQL)
-Wants=postgres.service keycloak.service
-Before=postgres.service keycloak-init.service keycloak.service
+Description=IdP pod (ZITADEL and PostgreSQL)
+Wants=postgres.service zitadel.service zitadel-login.service idp-webhook.service
+Before=postgres.service zitadel.service zitadel-login.service
 
 [Service]
 Environment=PODMAN_SYSTEMD_UNIT=%n
@@ -23,8 +26,9 @@ ExecStartPre=/usr/bin/podman pod create \
     --infra-conmon-pidfile=%t/idp.pid \
     --pod-id-file=%t/idp.pod-id \
     --name=%N \
-    --network=pasta \
+    --network=pasta:-T,${IDP_WEBHOOK_PORT} \
     --publish=127.0.0.1:${TCP_PORT}:8080 \
+    --publish=127.0.0.1:${ZITADEL_LOGIN_PORT}:3000 \
     --replace
 ExecStart=/usr/bin/podman pod start --pod-id-file=%t/idp.pod-id
 ExecStop=/usr/bin/podman pod stop --ignore --pod-id-file=%t/idp.pod-id -t 10

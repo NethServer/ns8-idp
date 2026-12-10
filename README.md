@@ -2,6 +2,10 @@
 
 Single sign-on and identity federation for NethServer 8 applications, based on Keycloak
 
+> **Spike branch:** Keycloak is replaced by ZITADEL here, see
+> [ZITADEL-SPIKE.md](ZITADEL-SPIKE.md). The rest of this README
+> describes the Keycloak module of the main branch.
+
 ## Install
 
 Install the module (application) on cluster node 1:

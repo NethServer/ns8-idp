@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Actions v2 target of ZITADEL, a "restCall" request execution on
+# zitadel.user.v2.UserService/CreateUser. Login V2 calls CreateUser when
+# a user logs in for the first time with an external IdP. Before ZITADEL
+# creates the user, this webhook:
+#
+# - finds the account in the user domain of the organization by its
+#   federated account marker (employeeType = IdP alias, employeeNumber =
+#   user ID at the IdP, the Entra ID oid);
+# - otherwise creates it with the add-user action of the account
+#   provider, and writes the marker;
+# - returns the request with the user name of the account, so the
+#   ZITADEL user name equals the user domain user name.
+#
+# An account with the same user name but without the marker is not
+# converted: the webhook answers an error, and ZITADEL refuses the
+# login. Any error blocks the user creation (interruptOnError).
+
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import re
+import sys
+import time
+
+import agent
+import agent.ldapproxy
+import ldap3
+from ldap3.utils.conv import escape_filter_chars
+
+sys.path.insert(0, os.path.expanduser("~/.config/pypkg"))
+import zitadel
+
+MAX_SIGNATURE_AGE = 300
+
+
+def log(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+class Refused(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def check_signature(header, body, key):
+    fields = dict(item.split("=", 1) for item in header.split(",") if "=" in item)
+    timestamp = fields.get("t", "")
+    if not timestamp.isdigit() or abs(time.time() - int(timestamp)) > MAX_SIGNATURE_AGE:
+        raise Refused(401, "missing or expired signature timestamp")
+    expected = hmac.new(key.encode(), timestamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, fields.get("v1", "")):
+        raise Refused(401, "bad signature")
+
+
+def user_name_of(upn):
+    """Convert the IdP user name (the Entra ID UPN) to a user domain user
+    name: the local part, with the characters allowed by add-user."""
+    local = upn.split("@", 1)[0].lower()
+    local = re.sub(r"[^-._a-z0-9]", "", local)
+    if not re.match(r"^[a-z][-._a-z0-9]*$", local):
+        raise Refused(422, f"cannot derive a user name from {upn!r}")
+    # sAMAccountName is at most 20 characters
+    return local[:20]
+
+
+def connect(domain, account):
+    ldp = agent.ldapproxy.Ldapproxy().get_domain(domain)
+    server = ldap3.Server(ldp["host"], port=int(ldp["port"]), get_info=ldap3.NONE)
+    conn = ldap3.Connection(server, user=account["bind_dn"], password=account["password"],
+        auto_bind=True, raise_exceptions=True)
+    return conn, ldp["base_dn"]
+
+
+def find_one(conn, base_dn, ldap_filter):
+    conn.search(base_dn, ldap_filter, attributes=["sAMAccountName", "employeeType", "employeeNumber"])
+    if len(conn.entries) > 1:
+        raise Refused(409, f"several accounts match {ldap_filter}")
+    return conn.entries[0] if conn.entries else None
+
+
+def provision(request, settings):
+    org_id = request.get("organizationId", "")
+    domain = settings.get("orgs", {}).get(org_id)
+    human = request.get("human") or {}
+    links = human.get("idpLinks") or []
+    if not domain or not links:
+        # Not a federated user of a user domain organization
+        return request
+    link = links[0]
+    alias = settings.get("idps", {}).get(link.get("idpId", ""))
+    if not alias:
+        raise Refused(422, f"unknown IdP {link.get('idpId')}")
+    external_id = link.get("userId", "")
+    upn = link.get("userName") or request.get("username") or human.get("email", {}).get("email", "")
+    if not external_id or not upn:
+        raise Refused(422, "the IdP link has no user ID or user name")
+    account = settings["domains"][domain]["service_account"]
+    conn, base_dn = connect(domain, account)
+    try:
+        marker_filter = ("(&(objectClass=user)(objectCategory=person)"
+            f"(employeeType={escape_filter_chars(alias)})(employeeNumber={escape_filter_chars(external_id)}))")
+        entry = find_one(conn, base_dn, marker_filter)
+        if entry:
+            user = str(entry.sAMAccountName)
+            log(f"{alias} user {external_id} is linked to the existing account {user}@{domain}")
+        else:
+            user = user_name_of(upn)
+            if find_one(conn, base_dn, f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(user)}))"):
+                raise Refused(409, f"account {user}@{domain} exists and is not linked to {alias} user {external_id}")
+            profile = human.get("profile") or {}
+            display_name = profile.get("displayName") or " ".join(
+                filter(None, [profile.get("givenName"), profile.get("familyName")])) or user
+            data = {"user": user, "display_name": display_name, "locked": False}
+            mail = (human.get("email") or {}).get("email", "")
+            if "@" in mail:
+                data["mail"] = mail
+            log(f"Creating account {user}@{domain} for {alias} user {external_id}")
+            response = agent.tasks.run(agent_id=f"module/{zitadel.domain_provider(domain)}", action="add-user",
+                data=data, extra={"isNotificationHidden": True})
+            if response["exit_code"] != 0:
+                raise Refused(502, f"add-user {user} failed: {response.get('error') or response.get('output')}")
+            entry = find_one(conn, base_dn, f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(user)}))")
+            if not entry:
+                raise Refused(502, f"account {user}@{domain} not found after add-user")
+            conn.modify(entry.entry_dn, {
+                "employeeType": [(ldap3.MODIFY_REPLACE, [alias])],
+                "employeeNumber": [(ldap3.MODIFY_REPLACE, [external_id])],
+            })
+            log(f"Account {user}@{domain} created with the {alias} marker")
+    finally:
+        conn.unbind()
+    request["username"] = user
+    return request
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+
+    def reply(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        settings = zitadel.load_secrets()
+        try:
+            if self.path != "/createuser":
+                raise Refused(404, "unknown path")
+            key = settings.get("webhook", {}).get("signing_key")
+            if not key:
+                raise Refused(503, "signing key not configured")
+            check_signature(self.headers.get("ZITADEL-Signature") or self.headers.get("X-ZITADEL-Signature") or "",
+                body, key)
+            context = json.loads(body)
+            log(f"{context.get('fullMethod')} org={context.get('request', {}).get('organizationId')}"
+                f" idpLinks={json.dumps((context.get('request', {}).get('human') or {}).get('idpLinks'))}")
+            self.reply(200, provision(context.get("request") or {}, settings))
+        except Refused as ex:
+            log(f"Refused ({ex.status}): {ex}")
+            self.reply(ex.status, {"error": str(ex)})
+        except Exception as ex:
+            log(f"Error: {ex!r}")
+            self.reply(500, {"error": "internal error"})
+
+    def log_message(self, fmt, *args):
+        log(fmt % args)
+
+
+# Requests are served one at a time, in the main thread: agent.tasks.run()
+# needs it, and serial requests cannot create the same account twice.
+server = http.server.HTTPServer(("127.0.0.1", int(os.environ["IDP_WEBHOOK_PORT"])), Handler)
+log(f"Listening on 127.0.0.1:{os.environ['IDP_WEBHOOK_PORT']}")
+server.serve_forever()
