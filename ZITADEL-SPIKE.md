@@ -176,6 +176,56 @@ Results:
 - Finalizing an auth request with a session needs the login-client
   role: the IAM_OWNER machine user gets "No matching permissions".
 
+## Mail audience and introspection
+
+The contract lets a webmail client add the mail module client to its
+token audience (`register-client` `audience`), because the mail server
+(Dovecot) introspects tokens and accepts only those that list it.
+
+In ZITADEL, introspection answers `active: true` only when the token
+`aud` contains the client ID or the **project ID** of the introspecting
+client (`validateIntrospectionAudience`). The audience comes from the
+auth request: an action cannot change `aud` (`append_claims` skips
+existing claims). A token gets the audience of another project in two
+ways only:
+
+- the client requests the scope
+  `urn:zitadel:iam:org:project:id:<project>:aud`;
+- the client is an app of the same project.
+
+Test, with `zitadel-spike-login` (`"introspect": true`), as `alice`: an
+API app `mail-introspection` in the project `ns8-mail` stands for
+Dovecot, and introspects the access token.
+
+| Case | Token `aud` | Introspection |
+|---|---|---|
+| test app (project `ns8-spike`, JWT) | client, `ns8-spike` | `active: false` |
+| test app + mail project `aud` scope | + `ns8-mail` | `active: true` |
+| `webmail` app inside `ns8-mail` (opaque token) | client, `ns8-mail` | `active: true` |
+| test app + mail scope, with the audience check | | login refused |
+| same, audience registered for the client | + `ns8-mail` | `active: true` |
+
+- **Any client can take the audience of any project**, just by asking
+  for its scope: the audience is decided by the client, not by the
+  provider as with `register-client`. A Request execution on
+  `zitadel.oidc.v2.OIDCService/CreateCallback`, which completes every
+  Login V2 login, closes it: the webhook reads the auth request with the
+  login-client PAT and refuses project audiences not registered for the
+  client (`audiences` in `state/zitadel.json`).
+- **The consumer must request the audience scope**, or the provider must
+  put the client in the project of the mail module. The scope works for
+  several audiences, but the client must know the project ID:
+  `register-client` would have to return the scopes to request. The
+  same project needs no client change, but a client can be in one
+  project only.
+- When active, the introspection has `username` and
+  `preferred_username` (the user domain user name, as Dovecot needs) and
+  `ldap_uuid`. Opaque and JWT access tokens behave the same.
+- **Every introspection runs `preuserinfo`**, so one more webhook call
+  and LDAP lookup for each IMAP or SMTP authentication that Dovecot does
+  not cache.
+- Not tested with a real Dovecot: the mail module with OIDC is on its
+  `feat-8080` branch.
+
 To do: the `ldap_uuid` claim of a federated user in a browser login,
-the mail audience and introspection, the isolation between user domain
-organizations, OpenLDAP domains.
+the isolation between user domain organizations, OpenLDAP domains.

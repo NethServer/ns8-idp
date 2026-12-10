@@ -213,6 +213,23 @@ for function in ("preuserinfo", "preaccesstoken"):
     })
 log(f"Claims target: {webhook['claims_target_id']}")
 
+# Project audiences requested with scopes are allowed only to the
+# clients registered for them (state/zitadel.json "audiences")
+if not webhook.get("callback_target_id"):
+    target = api("POST", "/v2/actions/targets", {
+        "name": "ns8-callback",
+        "restCall": {"interruptOnError": True},
+        "endpoint": f"http://127.0.0.1:{os.environ['IDP_WEBHOOK_PORT']}/callback",
+        "timeout": "10s",
+    })
+    webhook.update(callback_target_id=target["id"], callback_signing_key=target["signingKey"])
+    update(lambda d: d.update(webhook=webhook))
+api("PUT", "/v2/actions/executions", {
+    "condition": {"request": {"method": "/zitadel.oidc.v2.OIDCService/CreateCallback"}},
+    "targets": [webhook["callback_target_id"]],
+})
+log(f"Callback target: {webhook['callback_target_id']}")
+
 # Test OIDC application, to start a login in the organization. The
 # redirect URI is a missing page of the idp host: the code in the
 # address bar is enough for the test.
@@ -232,6 +249,34 @@ if not app:
     }, org_id=org_id)
     app = {"project_id": project_id, "client_id": created["clientId"], "client_secret": created.get("clientSecret")}
     update(lambda d: d["domains"][domain].update(test_app=app))
+
+# Mail audience test: an API client in its own project stands for the
+# Dovecot introspection client, and a webmail app is created inside the
+# same project, so its tokens carry the project ID in the audience.
+mail = zitadel.load_secrets()["domains"][domain].get("mail")
+if not mail:
+    mail_project_id = api("POST", "/management/v1/projects", {"name": "ns8-mail"}, org_id=org_id)["id"]
+    introspector = api("POST", f"/management/v1/projects/{mail_project_id}/apps/api", {
+        "name": "mail-introspection",
+        "authMethodType": "API_AUTH_METHOD_TYPE_BASIC",
+    }, org_id=org_id)
+    webmail = api("POST", f"/management/v1/projects/{mail_project_id}/apps/oidc", {
+        "name": "webmail",
+        "redirectUris": [redirect_uri],
+        "responseTypes": ["OIDC_RESPONSE_TYPE_CODE"],
+        "grantTypes": ["OIDC_GRANT_TYPE_AUTHORIZATION_CODE"],
+        "appType": "OIDC_APP_TYPE_WEB",
+        "authMethodType": "OIDC_AUTH_METHOD_TYPE_BASIC",
+        "accessTokenType": "OIDC_TOKEN_TYPE_BEARER",
+        "idTokenUserinfoAssertion": True,
+    }, org_id=org_id)
+    mail = {
+        "project_id": mail_project_id,
+        "introspection": {"client_id": introspector["clientId"], "client_secret": introspector["clientSecret"]},
+        "webmail_app": {"client_id": webmail["clientId"], "client_secret": webmail["clientSecret"]},
+    }
+    update(lambda d: d["domains"][domain].update(mail=mail))
+log(f"Mail project: {mail['project_id']}")
 
 query = urllib.parse.urlencode({
     "client_id": app["client_id"],

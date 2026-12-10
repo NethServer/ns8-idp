@@ -29,7 +29,10 @@ request = json.load(sys.stdin)
 domain = request["domain"]
 host = os.environ["IDP_HOSTNAME"]
 settings = zitadel.load_secrets()["domains"][domain]
-app = settings["test_app"]
+# "app": "test" (project ns8-spike, JWT access tokens) or "webmail"
+# (project ns8-mail, opaque access tokens)
+app = settings["mail"]["webmail_app"] if request.get("app") == "webmail" else settings["test_app"]
+extra_scopes = request.get("extra_scopes", [])
 org_id = settings["org_id"]
 redirect_uri = f"https://{host}/spike-callback"
 
@@ -56,7 +59,7 @@ query = urllib.parse.urlencode({
     "client_id": app["client_id"],
     "redirect_uri": redirect_uri,
     "response_type": "code",
-    "scope": f"openid profile email urn:zitadel:iam:org:id:{org_id}",
+    "scope": " ".join([f"openid profile email urn:zitadel:iam:org:id:{org_id}", *extra_scopes]),
     "state": "spike",
 })
 status, location, _ = http_call("GET", f"/oauth/v2/authorize?{query}")
@@ -95,6 +98,20 @@ if status != 200:
     sys.exit(f"token request failed: {status} {tokens}")
 
 show("id_token", claims(tokens["id_token"]))
-show("access_token", claims(tokens["access_token"]))
+if tokens["access_token"].count(".") == 2:
+    show("access_token", claims(tokens["access_token"]))
+else:
+    print("access_token opaque")
 status, _, body = http_call("GET", "/oidc/v1/userinfo", headers={"Authorization": f"Bearer {tokens['access_token']}"})
 show("userinfo", json.loads(body))
+
+if request.get("introspect"):
+    # Introspect the access token as the mail server (Dovecot) does,
+    # with the credentials of the mail introspection client
+    mail = settings["mail"]["introspection"]
+    basic = base64.b64encode(f"{mail['client_id']}:{mail['client_secret']}".encode()).decode()
+    status, _, body = http_call("POST", "/oauth/v2/introspect", urllib.parse.urlencode({
+        "token": tokens["access_token"],
+    }), {"Authorization": f"Basic {basic}", "Content-Type": "application/x-www-form-urlencoded"})
+    show(f"introspection (HTTP {status})", json.loads(body),
+        keys=("active", "aud", "client_id", "username", "preferred_username", "ldap_uuid", "scope"))

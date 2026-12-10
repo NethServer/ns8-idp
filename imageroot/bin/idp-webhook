@@ -215,6 +215,27 @@ def complete_profile(response):
     return response
 
 
+AUD_SCOPE = re.compile(r"^urn:zitadel:iam:org:project:id:([^:]+):aud$")
+
+
+def check_audience(request, settings):
+    """Request execution on OIDCService/CreateCallback, which completes
+    every login of Login V2. Any client can ask for the audience of any
+    project with a scope: refuse the project audiences that the client
+    was not registered for, like the audience attribute of
+    register-client."""
+    auth_request_id = request.get("authRequestId", "")
+    auth_request = zitadel.api("GET", f"/v2/oidc/auth_requests/{auth_request_id}",
+        pat="login-client.pat")["authRequest"]
+    client_id = auth_request.get("clientId", "")
+    allowed = settings.get("audiences", {}).get(client_id, [])
+    for scope in auth_request.get("scope", []):
+        match = AUD_SCOPE.match(scope)
+        if match and match.group(1) not in allowed:
+            raise Refused(403, f"client {client_id} is not allowed the audience of project {match.group(1)}")
+    return request
+
+
 def ldap_uuid_claims(context, settings):
     """Function execution preuserinfo/preaccesstoken: add the ldap_uuid
     claim, the LDAP account key that Nextcloud uses as user ID. For AD
@@ -263,7 +284,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         settings = zitadel.load_secrets()
         try:
             targets = {"/createuser": "signing_key", "/intent": "intent_signing_key",
-                "/claims": "claims_signing_key"}
+                "/claims": "claims_signing_key", "/callback": "callback_signing_key"}
             if self.path not in targets:
                 raise Refused(404, "unknown path")
             key = settings.get("webhook", {}).get(targets[self.path])
@@ -272,6 +293,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             check_signature(self.headers.get("ZITADEL-Signature") or self.headers.get("X-ZITADEL-Signature") or "",
                 body, key)
             context = json.loads(body)
+            if self.path == "/callback":
+                self.reply(200, check_audience(context.get("request") or {}, settings))
+                return
             if self.path == "/claims":
                 self.reply(200, ldap_uuid_claims(context, settings))
                 return
