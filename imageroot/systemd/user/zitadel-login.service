@@ -32,8 +32,9 @@ ExecStart=/usr/bin/podman run \
     --volume=bootstrap:/zitadel/bootstrap:ro,z \
     --env=ZITADEL_API_URL=http://localhost:8080 \
     --env=NEXT_PUBLIC_BASE_PATH=/ui/v2/login \
-    --env=ZITADEL_SERVICE_USER_TOKEN_FILE=/zitadel/bootstrap/login-client.pat \
-    --env=CUSTOM_REQUEST_HEADERS=Host:${IDP_HOSTNAME},X-Forwarded-Proto:https \
+    --env=AUDIENCE=https://${IDP_HOSTNAME} \
+    --env-file=./login-systemuser.env \
+    --env=CUSTOM_REQUEST_HEADERS=X-Forwarded-Proto:https \
     --env=PORT=3000 \
     --env-file=./passwords.env \
     ${ZITADEL_LOGIN_IMAGE}

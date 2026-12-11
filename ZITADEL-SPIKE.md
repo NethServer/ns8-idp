@@ -305,6 +305,78 @@ on rl2, with realms for `ad1.test` and `ldap2.test`. Both hosts have
 - Overall: ZITADEL needs roughly half the memory of Keycloak and
   starts three times faster, with images of a similar size.
 
+## One virtual instance per user domain
+
+One ZITADEL process and database can serve many virtual instances,
+each with its own host name, issuer, users, organizations, IdPs,
+projects and Actions v2 targets. `ldap2.test` moved from an
+organization of the default instance to its own instance, on host
+`ejabberd1.dp.nethserver.net`; `ad1.test` stays in the default instance
+on `idp1.dp.nethserver.net`.
+
+How the spike does it:
+
+- `create-module/15systemuser` generates the key pair of a system API
+  user (`ns8-system`, roles `SYSTEM_OWNER` and `IAM_LOGIN_CLIENT`).
+  ZITADEL gets the public key in `ZITADEL_SYSTEMAPIUSERS`; the module
+  signs short-lived JWTs with the private key (audience: the external
+  URL of the default instance).
+- `zitadel-spike-setup` with `instance_host` creates the instance with
+  `POST /system/v1/instances/_create` (first organization named after
+  the user domain, a machine IAM owner whose PAT is returned and kept in
+  `instance-<domain>.pat`), sets the Login V2 base URI of the instance
+  to its own host, adds the Traefik routes of the host, then configures
+  the instance like the default one: LDAP IdP, the four webhook
+  targets and executions, the test and mail projects.
+- Login V2 runs in system user mode (`SYSTEM_USER_ID`,
+  `SYSTEM_USER_PRIVATE_KEY`, `AUDIENCE`) instead of the login-client
+  PAT, and without the forced `Host` header: one container serves every
+  instance, selected by the host of the browser request
+  (`x-zitadel-instance-host`).
+- The webhook tries the signing keys of each instance for the path:
+  the matching key tells the instance. Organization, IdP and client IDs
+  are unique across instances, so the organization to user domain map
+  is unchanged.
+
+| Test | Result |
+|---|---|
+| `alice@ldap2` to the ldap2 app | works: issuer `https://ejabberd1.dp.nethserver.net`, `preferred_username` **`alice`** |
+| `bob@ldap2` to the ldap2 webmail, introspection by the ldap2 mail client | `active: true`, `username` `bob`, `ldap_uuid` |
+| `alice@ad1` to the ad1 app | works: issuer `https://idp1.dp.nethserver.net`, `preferred_username` `alice` |
+| `bob@ldap2` to the ad1 app, no org scope | refused: the ldap2 IdP does not exist in the default instance |
+| `alice@ad1` to the ldap2 app, no org scope | refused, the same way |
+| ldap2 token introspected by the ad1 mail client | `active: false` |
+| ad1 token introspected by the ldap2 mail client | `active: false` |
+| authorize on the ldap2 host | redirects to `https://ejabberd1.dp.nethserver.net/ui/v2/login/...` |
+| discovery and login page through Traefik, both hosts | 200; Let's Encrypt certificate for the new host |
+
+- **Plain user names in every user domain**: login names are unique
+  per instance, so `preferred_username` keeps the user name of the
+  user domain, as the contract says. No `@domain` suffix, no extra
+  claim.
+- **Isolation by construction**: users, IdPs, clients and tokens of a
+  user domain do not exist for the other instances. The project check
+  is no longer what keeps user domains apart.
+- **One host name per user domain**: ZITADEL selects the instance by
+  host, and its endpoints are at the root of the host, so a path prefix
+  like `/realms/<domain>` of Keycloak is not possible. Each user domain
+  needs a DNS name and a certificate (a wildcard name would help), and
+  `srv/http/oidc` must publish more than one host, or the issuer of
+  each user domain, as `register-client` already returns it.
+- Cost: ZITADEL 193 MB and Login V2 131 MB after the instance and its
+  logins, no measurable growth.
+- Right after the instance creation, the first call with its PAT got
+  "No matching permissions found"; a retry worked. The module must wait
+  for the new instance to be ready.
+- Each instance also gets a generated domain,
+  `<name>-<random>.<ExternalDomain>`.
+- At startup, Login V2 logs "Instance not found" for `localhost:8080`:
+  its self check has no instance host. Harmless.
+- Not tested: a browser login on the new host (the routes are ready),
+  Entra ID in a virtual instance (redirect URI
+  `https://<instance host>/idps/callback`), instance removal with the
+  user domain.
+
 ## Summary
 
 | Step | Result |
@@ -314,12 +386,14 @@ on rl2, with realms for `ad1.test` and `ldap2.test`. Both hosts have
 | 3. Mail audience and introspection | works, but restricting audiences needs a CreateCallback webhook |
 | 4. Isolation between user domains | needs the project check on every project; user names collide across domains, or `preferred_username` gets a `@domain` suffix |
 | 5. Resources | about half the memory of Keycloak, faster start |
+| 6. One virtual instance per user domain | works: plain user names, separate issuers, isolation by construction; one host name per user domain |
 
 ZITADEL fits the NS8 contract only with a webhook service of the
 module on the login path (user creation, names, claims, audiences).
-The single issuer and the instance-wide user names are the main gaps
-for more than one user domain: one virtual instance per user domain,
-not tested, could close them.
+With one virtual instance per user domain, the single issuer and the
+instance-wide user names are no longer a problem: the price is a host
+name for each user domain.
 
-To do: the `ldap_uuid` claim of a federated user in a browser login,
-virtual instances per user domain.
+To do: a browser login and Entra ID in a virtual instance, the
+`ldap_uuid` claim of a federated user in a browser login, instance
+removal.

@@ -39,6 +39,7 @@ ExecStart=/usr/bin/podman run \
     --volume=bootstrap:/zitadel/bootstrap:z \
     --env-file=%E/etc/zitadel.env \
     --env-file=./passwords.env \
+    --env-file=./systemapi.env \
     --env=ZITADEL_EXTERNALDOMAIN=${IDP_HOSTNAME} \
     --env=ZITADEL_DEFAULTINSTANCE_FEATURES_LOGINV2_BASEURI=https://${IDP_HOSTNAME}/ui/v2/login/ \
     --env=ZITADEL_OIDC_DEFAULTLOGINURLV2=https://${IDP_HOSTNAME}/ui/v2/login/login?authRequest= \

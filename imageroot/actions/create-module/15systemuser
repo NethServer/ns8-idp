@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Generate the key pair of the ZITADEL system API user. The system user
+# creates a virtual instance for each user domain, and Login V2 signs
+# its API requests as this user, so that one login container serves
+# every instance. ZITADEL gets the public key, Login V2 the private one.
+
+import base64
+import json
+import os
+import subprocess
+
+import agent
+import zitadel
+
+old_umask = os.umask(0o077)
+try:
+    if not os.path.exists(zitadel.SYSTEM_KEY_FILE):
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+            "-out", zitadel.SYSTEM_KEY_FILE], check=True)
+    public_pem = subprocess.run(["openssl", "pkey", "-in", zitadel.SYSTEM_KEY_FILE, "-pubout"],
+        check=True, capture_output=True).stdout
+    with open(zitadel.SYSTEM_KEY_FILE, "rb") as fp:
+        private_pem = fp.read()
+    system_api_users = {zitadel.SYSTEM_USER: {
+        "KeyData": base64.b64encode(public_pem).decode(),
+        "Memberships": [{"MemberType": "System", "Roles": ["SYSTEM_OWNER", "IAM_LOGIN_CLIENT"]}],
+    }}
+    with agent.safe_open("systemapi.env") as fp:
+        fp.write(f"ZITADEL_SYSTEMAPIUSERS={json.dumps(system_api_users, separators=(',', ':'))}\n")
+    with agent.safe_open("login-systemuser.env") as fp:
+        fp.write(f"SYSTEM_USER_ID={zitadel.SYSTEM_USER}\n")
+        fp.write(f"SYSTEM_USER_PRIVATE_KEY={base64.b64encode(private_pem).decode()}\n")
+finally:
+    os.umask(old_umask)

@@ -35,7 +35,38 @@ from zitadel import ApiError, api
 request = json.load(sys.stdin)
 domain = request["domain"]
 entra = request.get("entra")
-host = os.environ["IDP_HOSTNAME"]
+# "instance_host": give the user domain its own virtual instance, with
+# this host name as OIDC issuer. Without it, the user domain is an
+# organization of the default instance.
+if request.get("instance_host"):
+    print(f"Instance: {zitadel.create_instance(domain, request['instance_host'])}", file=sys.stderr)
+zitadel.use_instance(domain)
+host = zitadel.instance_host()
+if host != os.environ["IDP_HOSTNAME"]:
+    # The default instance features point Login V2 to IDP_HOSTNAME:
+    # a virtual instance needs its own host, or the login runs in the
+    # default instance
+    api("PUT", "/v2/features/instance", {"loginV2": {"required": True, "baseUri": f"https://{host}/ui/v2/login/"}})
+    # Routes of the instance host to the same ZITADEL and Login V2
+    # containers: ZITADEL selects the instance by host name
+    route_name = f"{os.environ['MODULE_ID']}-{domain.replace('.', '-')}"
+    agent.set_route({
+        "instance": route_name,
+        "url": f"h2c://127.0.0.1:{os.environ['TCP_PORT']}",
+        "host": host,
+        "http2https": True,
+        "lets_encrypt": True,
+        "lets_encrypt_check": True,
+        "lets_encrypt_cleanup": True,
+    })
+    agent.set_route({
+        "instance": f"{route_name}-login",
+        "url": f"http://127.0.0.1:{os.environ['ZITADEL_LOGIN_PORT']}",
+        "host": host,
+        "path": "/ui/v2/login",
+        "http2https": True,
+        "lets_encrypt": False,
+    })
 
 
 def log(*args):
@@ -176,8 +207,9 @@ if not ldap_idp_id:
         d.setdefault("idps", {}).update({ldap_idp_id: "ldap"})))
 log(f"LDAP IdP: {ldap_idp_id}")
 
-# Actions v2 target and execution, shared by all organizations
-webhook = zitadel.load_secrets().get("webhook", {})
+# Actions v2 targets and executions, shared by all organizations of the
+# instance
+webhook = dict(zitadel.webhook_settings())
 if not webhook.get("target_id"):
     target = api("POST", "/v2/actions/targets", {
         "name": "ns8-createuser",
@@ -186,7 +218,7 @@ if not webhook.get("target_id"):
         "timeout": "30s",
     })
     webhook = {"target_id": target["id"], "signing_key": target["signingKey"]}
-    update(lambda d: d.update(webhook=webhook))
+    update(lambda d: zitadel.webhook_settings(data=d).update(webhook))
 api("PUT", "/v2/actions/executions", {
     "condition": {"request": {"method": "/zitadel.user.v2.UserService/CreateUser"}},
     "targets": [webhook["target_id"]],
@@ -203,7 +235,7 @@ if not webhook.get("intent_target_id"):
         "timeout": "10s",
     })
     webhook.update(intent_target_id=target["id"], intent_signing_key=target["signingKey"])
-    update(lambda d: d.update(webhook=webhook))
+    update(lambda d: zitadel.webhook_settings(data=d).update(webhook))
 api("PUT", "/v2/actions/executions", {
     "condition": {"response": {"method": "/zitadel.user.v2.UserService/RetrieveIdentityProviderIntent"}},
     "targets": [webhook["intent_target_id"]],
@@ -219,7 +251,7 @@ if not webhook.get("claims_target_id"):
         "timeout": "10s",
     })
     webhook.update(claims_target_id=target["id"], claims_signing_key=target["signingKey"])
-    update(lambda d: d.update(webhook=webhook))
+    update(lambda d: zitadel.webhook_settings(data=d).update(webhook))
 for function in ("preuserinfo", "preaccesstoken"):
     api("PUT", "/v2/actions/executions", {
         "condition": {"function": {"name": function}},
@@ -237,7 +269,7 @@ if not webhook.get("callback_target_id"):
         "timeout": "10s",
     })
     webhook.update(callback_target_id=target["id"], callback_signing_key=target["signingKey"])
-    update(lambda d: d.update(webhook=webhook))
+    update(lambda d: zitadel.webhook_settings(data=d).update(webhook))
 api("PUT", "/v2/actions/executions", {
     "condition": {"request": {"method": "/zitadel.oidc.v2.OIDCService/CreateCallback"}},
     "targets": [webhook["callback_target_id"]],

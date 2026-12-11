@@ -48,15 +48,107 @@ def admin_pat(name=ADMIN_PAT_FILE):
         return fp.read().strip()
 
 
-def api(method, path, body=None, org_id=None, pat=ADMIN_PAT_FILE):
+SYSTEM_USER = "ns8-system"
+SYSTEM_KEY_FILE = "systemuser.key"
+
+# The instance that api() calls: None is the first (default) instance,
+# on IDP_HOSTNAME; otherwise the user domain of a virtual instance.
+_instance = None
+
+
+def system_token(lifetime=300):
+    """Return a JWT of the system API user, signed with its private key
+    (RS256). The audience is the external URL of ZITADEL."""
+    import base64
+    import time
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    def b64(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    now = int(time.time())
+    header = b64(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+    payload = b64(json.dumps({"iss": SYSTEM_USER, "sub": SYSTEM_USER, "aud": f"https://{os.environ['IDP_HOSTNAME']}",
+        "iat": now, "exp": now + lifetime}).encode())
+    with open(SYSTEM_KEY_FILE, "rb") as fp:
+        key = serialization.load_pem_private_key(fp.read(), password=None)
+    signature = key.sign(f"{header}.{payload}".encode(), padding.PKCS1v15(), hashes.SHA256())
+    return f"{header}.{payload}.{b64(signature)}"
+
+
+def use_instance(domain):
+    """Direct api() to the virtual instance of the user domain, or to the
+    default instance if the domain has none."""
+    global _instance
+    _instance = domain if domain in load_secrets().get("instances", {}) else None
+
+
+def instance_host(domain=None):
+    """Return the host name, and OIDC issuer host, of the instance of the
+    user domain (default: the current instance)."""
+    domain = _instance if domain is None else domain
+    instance = load_secrets().get("instances", {}).get(domain)
+    return instance["host"] if instance else os.environ["IDP_HOSTNAME"]
+
+
+def create_instance(domain, host):
+    """Create the virtual instance of the user domain with the system API.
+    Its first organization is named after the domain, and its IAM owner
+    is a machine user whose PAT is stored in instance-<domain>.pat."""
+    instances = load_secrets().get("instances", {})
+    if domain in instances:
+        return instances[domain]["id"]
+    resp = api("POST", "/system/v1/instances/_create", {
+        "instanceName": domain,
+        "firstOrgName": domain,
+        "customDomain": host,
+        "defaultLanguage": "en",
+        "machine": {
+            "userName": "ns8-agent",
+            "name": "NS8 agent",
+            "personalAccessToken": {"expirationDate": "2099-01-01T00:00:00Z"},
+        },
+    }, token=system_token(), host=os.environ["IDP_HOSTNAME"])
+    old_umask = os.umask(0o077)
+    try:
+        with agent.safe_open(f"instance-{domain}.pat") as fp:
+            fp.write(resp["pat"])
+    finally:
+        os.umask(old_umask)
+    data = load_secrets()
+    data.setdefault("instances", {})[domain] = {"id": resp["instanceId"], "host": host}
+    save_secrets(data)
+    return resp["instanceId"]
+
+
+def webhook_settings(domain=None, data=None):
+    """Return the Actions v2 targets of the instance of the user domain."""
+    data = load_secrets() if data is None else data
+    domain = _instance if domain is None else domain
+    if domain in data.get("instances", {}):
+        return data["instances"][domain].setdefault("webhook", {})
+    return data.setdefault("webhook", {})
+
+
+def api(method, path, body=None, org_id=None, pat=ADMIN_PAT_FILE, token=None, host=None):
     """Call the ZITADEL REST API on the pod port, with the host name of
-    the instance."""
+    the current instance. In a virtual instance the IAM owner is the
+    machine user created with the instance, and the login client is the
+    system user."""
+    if token is None:
+        if _instance is None:
+            token = admin_pat(pat)
+        elif pat == ADMIN_PAT_FILE:
+            token = admin_pat(f"instance-{_instance}.pat")
+        else:
+            token = system_token()
     url = f"http://127.0.0.1:{os.environ['TCP_PORT']}{path}"
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Host", os.environ["IDP_HOSTNAME"])
+    req.add_header("Host", host or instance_host())
     req.add_header("X-Forwarded-Proto", "https")
-    req.add_header("Authorization", f"Bearer {admin_pat(pat)}")
+    req.add_header("Authorization", f"Bearer {token}")
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "application/json")
     if org_id:

@@ -295,13 +295,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "/claims": "claims_signing_key", "/callback": "callback_signing_key"}
             if self.path not in targets:
                 raise Refused(404, "unknown path")
-            key = settings.get("webhook", {}).get(targets[self.path])
-            if not key:
+            # Each instance (the default one and one for each virtual
+            # instance of a user domain) has its own targets and keys:
+            # the matching key tells which instance sent the request
+            candidates = [(None, settings.get("webhook", {}).get(targets[self.path]))]
+            candidates += [(d, i.get("webhook", {}).get(targets[self.path]))
+                for d, i in settings.get("instances", {}).items()]
+            candidates = [(d, k) for d, k in candidates if k]
+            if not candidates:
                 raise Refused(503, "signing key not configured")
-            check_signature(self.headers.get("ZITADEL-Signature") or self.headers.get("X-ZITADEL-Signature") or "",
-                body, key)
+            header = self.headers.get("ZITADEL-Signature") or self.headers.get("X-ZITADEL-Signature") or ""
+            for instance, key in candidates:
+                try:
+                    check_signature(header, body, key)
+                    break
+                except Refused:
+                    continue
+            else:
+                raise Refused(401, "invalid signature")
             context = json.loads(body)
             if self.path == "/callback":
+                zitadel.use_instance(instance)
                 self.reply(200, check_audience(context.get("request") or {}, settings))
                 return
             if self.path == "/claims":

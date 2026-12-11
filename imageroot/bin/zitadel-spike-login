@@ -27,7 +27,10 @@ from zitadel import api
 
 request = json.load(sys.stdin)
 domain = request["domain"]
-host = os.environ["IDP_HOSTNAME"]
+# Every request goes to the instance of the application: the default one,
+# or the virtual instance of its user domain
+zitadel.use_instance(request.get("app_domain", domain))
+host = zitadel.instance_host()
 # "domain" is the user domain of the account, whose LDAP IdP checks the
 # password; "app_domain" (default: the same) owns the application.
 settings = zitadel.load_secrets()["domains"][domain]
@@ -113,7 +116,12 @@ show("userinfo", json.loads(body))
 if request.get("introspect"):
     # Introspect the access token as the mail server (Dovecot) does,
     # with the credentials of the mail introspection client
-    mail = app_settings["mail"]["introspection"]
+    # with the credentials of the mail introspection client. With
+    # "introspect_domain", the client of another user domain, and its
+    # instance, tries to introspect the token.
+    introspect_domain = request.get("introspect_domain", request.get("app_domain", domain))
+    mail = zitadel.load_secrets()["domains"][introspect_domain]["mail"]["introspection"]
+    host = zitadel.instance_host(introspect_domain)
     basic = base64.b64encode(f"{mail['client_id']}:{mail['client_secret']}".encode()).decode()
     status, _, body = http_call("POST", "/oauth/v2/introspect", urllib.parse.urlencode({
         "token": tokens["access_token"],
