@@ -119,6 +119,19 @@ def create_instance(domain, host):
     data = load_secrets()
     data.setdefault("instances", {})[domain] = {"id": resp["instanceId"], "host": host}
     save_secrets(data)
+    # The permissions of the new IAM owner reach the projections a few
+    # seconds later: until then its calls get "No matching permissions"
+    import time
+    for _ in range(30):
+        try:
+            api("GET", "/admin/v1/policies/login", token=admin_pat(f"instance-{domain}.pat"), host=host)
+            break
+        except ApiError as ex:
+            if ex.status not in (401, 403, 404):
+                raise
+            time.sleep(1)
+    else:
+        raise RuntimeError(f"instance {resp['instanceId']} of {domain} is not ready")
     return resp["instanceId"]
 
 

@@ -19,6 +19,7 @@ import http.client
 import json
 import os
 import sys
+import time
 import urllib.parse
 
 sys.path.insert(0, os.path.expanduser("~/.config/pypkg"))
@@ -88,10 +89,19 @@ if not user_id:
     print("created ZITADEL user", user_id)
 
 # 4. Session, auth request callback, code exchange
-session = api("POST", "/v2/sessions", {"checks": {
-    "user": {"userId": user_id},
-    "idpIntent": {"idpIntentId": intent["idpIntentId"], "idpIntentToken": intent["idpIntentToken"]},
-}})
+# A user created a moment ago may not be in the projections yet: the
+# session API answers "User could not be found" for a few seconds
+for attempt in range(10):
+    try:
+        session = api("POST", "/v2/sessions", {"checks": {
+            "user": {"userId": user_id},
+            "idpIntent": {"idpIntentId": intent["idpIntentId"], "idpIntentToken": intent["idpIntentToken"]},
+        }})
+        break
+    except zitadel.ApiError as ex:
+        if ex.status != 404 or attempt == 9:
+            raise
+        time.sleep(1)
 # Only the login client may finalize auth requests
 callback = api("POST", f"/v2/oidc/auth_requests/{auth_request_id}", {
     "session": {"sessionId": session["sessionId"], "sessionToken": session["sessionToken"]},
