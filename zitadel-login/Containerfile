@@ -1,18 +1,15 @@
-# Login V2 of ZITADEL with the LDAP IdP type in the redirect code.
+# Login V2 of ZITADEL with LDAP IdPs in the login name step.
 #
-# idpTypeToIdentityProviderType() (apps/login/src/lib/idp.ts) has no case
-# for IDP_TYPE_LDAP: when a user types a user name linked to an LDAP IdP,
-# the login page fails with "Unknown identity provider type"
-# (https://github.com/zitadel/zitadel/issues/12210). Add the missing case
-# to the compiled server chunks, after the JWT one, until it is fixed
-# upstream. The build fails if the code to patch is not found.
+# When a user types a user name linked to an LDAP IdP, or the
+# organization has only an LDAP IdP, the login page fails with "Unknown
+# identity provider type", and it would start an external IdP flow that
+# LDAP does not have (https://github.com/zitadel/zitadel/issues/12210).
+# patch-ldap.js fixes the compiled server chunks until it is fixed
+# upstream; the build fails if the code to patch is not found.
 
 ARG ZITADEL_LOGIN_IMAGE=ghcr.io/zitadel/zitadel-login:v4.22.0
 FROM ${ZITADEL_LOGIN_IMAGE}
 USER root
-RUN set -e; \
-    files=$(grep -rlE 'IDP_TYPE_JWT:return [A-Za-z_$]+\.[A-Za-z_$]+\.JWT;' /app/apps/login/.next); \
-    test -n "$files"; \
-    sed -i -E 's/case ([A-Za-z_$]+)\.([A-Za-z_$]+)\.IDP_TYPE_JWT:return ([A-Za-z_$]+)\.([A-Za-z_$]+)\.JWT;/&case \1.\2.IDP_TYPE_LDAP:return \3.\4.LDAP;/' $files; \
-    for f in $files; do grep -q 'IDP_TYPE_LDAP:return' "$f"; echo "patched $f"; done
+COPY patch-ldap.js /tmp/patch-ldap.js
+RUN node /tmp/patch-ldap.js /app/apps/login/.next && rm -f /tmp/patch-ldap.js
 USER nextjs
