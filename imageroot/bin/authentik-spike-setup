@@ -132,15 +132,14 @@ ident_stage = ensure("/stages/identification/", {"name": f"ns8-{slug}-identifica
     # with a placeholder user, replaced by the policy below
     "pretend_user_exists": True,
     "show_matched_user": True,
-    "sources": request.get("sources", []),
     "show_source_labels": True,
 })
 login_stage = find("/stages/user_login/", name="default-authentication-login")["pk"]
 
-# The scheduled LDAP sync runs every 2 hours: the policy also synchronizes
-# the typed user now, with the internal synchronizer of the source, so
-# new, renamed and disabled accounts are current at login.
-pending_expr = '''
+# The scheduled LDAP sync runs every 2 hours: login policies also
+# synchronize the user now, with the internal synchronizer of the
+# source, so new, renamed and disabled accounts are current at login.
+SYNC_CODE = """
 from authentik.core.models import User
 from authentik.sources.ldap.models import LDAPSource
 from authentik.sources.ldap.sync.users import UserLDAPSynchronizer
@@ -152,85 +151,176 @@ class SyncTask:
         pass
     warning = error = info
 
-plan = request.context.get("flow_plan")
-typed = plan.context.get("pending_user")
-name = (typed.username if typed else "").strip()
-name = name.removesuffix("@@DOMAIN@").lower()
-if name and "@" not in name:
+def sync_user(name):
+    name = (name or "").strip().lower().removesuffix("@@DOMAIN@")
+    if not name or "@" in name:
+        return None
     source = LDAPSource.objects.get(slug="@SOURCE@")
     syncer = UserLDAPSynchronizer(source, SyncTask())
     flt = "(&" + source.user_object_filter + "(@USERATTR@=" + escape_filter_chars(name) + "))"
     for page in syncer.search_paginator(syncer.base_dn_users, flt, attributes=[
             ALL_ATTRIBUTES, ALL_OPERATIONAL_ATTRIBUTES, source.object_uniqueness_field]):
         syncer.sync(page)
-user = User.objects.filter(username__iexact=name + "@@DOMAIN@", attributes__ns8_domain="@DOMAIN@").first()'''
-pending_expr = pending_expr.replace("@DOMAIN@", domain).replace("@SOURCE@", f"ldap-{slug}").replace(
-    "@USERATTR@", user_attr) + '''
+    return User.objects.filter(username__iexact=name + "@@DOMAIN@", attributes__ns8_domain="@DOMAIN@").first()
+
+plan = request.context["flow_plan"]
+""".replace("@DOMAIN@", domain).replace("@SOURCE@", source_slug).replace("@USERATTR@", user_attr)
+
+
+def ensure_policy(name, body):
+    return ensure("/policies/expression/", {"name": name}, {"name": name, "expression": SYNC_CODE + body}, key="pk")
+
+
+pending_policy = ensure_policy(f"ns8-{slug}-pending-user", """
+typed = plan.context.get("pending_user")
+user = sync_user(typed.username if typed else "")
 if not user or not user.is_active:
-    ak_message("Failed to authenticate.")
     return False
 if user.attributes.get("ns8_federated"):
     # Federated accounts log in only through their identity provider
-    ak_message("Failed to authenticate.")
     return False
 plan.context["pending_user"] = user
 return True
-'''
-pending_policy = ensure("/policies/expression/", {"name": f"ns8-{slug}-pending-user"}, {
-    "name": f"ns8-{slug}-pending-user",
-    "expression": pending_expr,
-}, key="pk")
+""")
+
 
 def bound(policy, target):
     res = api("GET", "/policies/bindings/", params={"policy": policy, "page_size": 100})["results"]
     return any(b["target"] == target for b in res)
 
 
-flow_slug = f"ns8-{slug}-authentication"
-flow = find("/flows/instances/", slug=flow_slug)
-if not flow:
-    flow = api("POST", "/flows/instances/", {
-        "name": f"{domain} login",
-        "slug": flow_slug,
-        "title": f"{domain} login",
-        "designation": "authentication",
-        "authentication": "none",
-    })
-flow_pk = flow["pk"]
-# A stage whose binding policies fail is skipped, not denied: a policy
-# on the password stage would let a refused user log in without a
-# password. The policy runs on a deny stage instead, negated: the flow
-# stops when the policy refuses the user. The password stage has no
-# policy, so it always runs.
+# A stage whose binding policies fail is skipped, not denied: a policy on
+# the password stage would let a refused user log in without a password.
+# Login policies run on a deny stage instead, negated: the flow stops when
+# the policy refuses the user, or fails.
 deny_stage = ensure("/stages/deny/", {"name": "ns8-deny"}, {
     "name": "ns8-deny",
     "deny_message": "Failed to authenticate.",
 })
-for order, stage, kwargs in [
-    (10, ident_stage, {}),
-    (15, deny_stage, {"evaluate_on_plan": False, "re_evaluate_policies": True}),
-    (20, password_stage, {"evaluate_on_plan": True, "re_evaluate_policies": False}),
-    (100, login_stage, {}),
-]:
-    binding = find("/flows/bindings/", target=flow_pk, order=order)
-    data = {"target": flow_pk, "stage": stage, "order": order, **kwargs}
-    if binding:
-        api("PATCH", f"/flows/bindings/{binding['pk']}/", data)
-    else:
-        api("POST", "/flows/bindings/", data)
-        # The POST answer has another pk than the list: policies bind to
-        # the pk of the list
+
+
+def ensure_flow(flow_slug, title, designation, stages):
+    """stages: list of (order, stage, guard policy or None)"""
+    flow = find("/flows/instances/", slug=flow_slug)
+    if not flow:
+        flow = api("POST", "/flows/instances/", {
+            "name": title, "slug": flow_slug, "title": title,
+            "designation": designation, "authentication": "none",
+        })
+    flow_pk = flow["pk"]
+    for order, stage, policy in stages:
         binding = find("/flows/bindings/", target=flow_pk, order=order)
-    # Only the deny stage has policies
-    # (the target filter of the list wants another ID: filter here)
-    for pb in api("GET", "/policies/bindings/", params={"page_size": 500})["results"]:
-        if pb["target"] == binding["pk"] and order != 15:
-            api("DELETE", f"/policies/bindings/{pb['pk']}/")
-    if order == 15 and not bound(pending_policy, binding["pk"]):
-        # Created with the policy binding model ID, listed with the pk
-        api("POST", "/policies/bindings/", {"policy": pending_policy, "target": binding["policybindingmodel_ptr_id"],
-                                            "order": 0, "negate": True})
-log(f"Flow {flow_slug}")
+        data = {"target": flow_pk, "stage": stage, "order": order,
+                "evaluate_on_plan": policy is None, "re_evaluate_policies": policy is not None}
+        if binding:
+            api("PATCH", f"/flows/bindings/{binding['pk']}/", data)
+        else:
+            api("POST", "/flows/bindings/", data)
+            # The POST answer has another pk than the list: policies bind
+            # to the pk of the list
+            binding = find("/flows/bindings/", target=flow_pk, order=order)
+        # (the target filter of the list wants another ID: filter here)
+        for pb in api("GET", "/policies/bindings/", params={"page_size": 500})["results"]:
+            if pb["target"] == binding["pk"] and pb["policy"] != policy:
+                api("DELETE", f"/policies/bindings/{pb['pk']}/")
+        if policy and not bound(policy, binding["pk"]):
+            # Created with the policy binding model ID, listed with the pk
+            api("POST", "/policies/bindings/", {"policy": policy, "target": binding["policybindingmodel_ptr_id"],
+                                                "order": 0, "negate": True})
+    log(f"Flow {flow_slug}")
+    return flow_pk
+
+
+# Entra ID federation: the enrollment flow creates or finds the account
+# in the user domain (idp-webhook), synchronizes it and links the Entra
+# ID user to it
+entra = request.get("entra")
+sources = []
+if entra:
+    import secrets as _secrets
+    state.setdefault("webhook_token", _secrets.token_urlsafe(32))
+    save_state(state)
+    dom_state = state["domains"][domain]
+    if "service_account" not in dom_state:
+        import cluster.userdomains
+        rdb = agent.redis_connect(use_replica=True)
+        provider_id = cluster.userdomains.list_domains(rdb)[domain]["providers"][0]["id"]
+        svc_user = f"{os.environ['MODULE_ID']}-svc"[:20]
+        svc_password = _secrets.token_urlsafe(24) + "aA1!"
+        svc_req = {"user": svc_user, "display_name": f"IdP service account of {os.environ['MODULE_ID']}",
+                   "password": svc_password, "locked": False, "groups": ["Domain Admins"],
+                   "no_password_expiration": True, "must_change_password": False}
+        res = agent.tasks.run(agent_id=f"module/{provider_id}", action="add-user", data=svc_req,
+                              extra={"isNotificationHidden": True})
+        if res["exit_code"] != 0:
+            res = agent.tasks.run(agent_id=f"module/{provider_id}", action="alter-user", data=svc_req,
+                                  extra={"isNotificationHidden": True})
+            agent.assert_exp(res["exit_code"] == 0, f"cannot set service account {svc_user}")
+        dom_state["service_account"] = {"user": svc_user, "bind_dn": f"{svc_user}@{domain}", "password": svc_password}
+        save_state(state)
+        log(f"Service account {svc_user}")
+    webhook = f"http://127.0.0.1:{os.environ['IDP_WEBHOOK_PORT']}/provision"
+    enroll_policy = ensure_policy(f"ns8-{slug}-entra-enroll", f"""
+import json, urllib.request
+connection = plan.context["goauthentik.io/sources/connection"]
+prompt = plan.context.get("prompt_data") or {{}}
+req = urllib.request.Request("{webhook}", method="POST", headers={{
+    "Content-Type": "application/json", "X-NS8-Token": "{state['webhook_token']}"}},
+    data=json.dumps({{"domain": "{domain}", "alias": "entra", "external_id": connection.identifier,
+        "upn": prompt.get("username"), "display_name": prompt.get("name"), "mail": prompt.get("email")}}).encode())
+answer = json.load(urllib.request.urlopen(req, timeout=60))
+user = sync_user(answer["user"])
+if not user or not user.is_active or user.attributes.get("ns8_federated") != "entra":
+    return False
+plan.context["pending_user"] = user
+return True
+""")
+    # Later logins: refresh the linked account, refuse disabled ones
+    auth_policy = ensure_policy(f"ns8-{slug}-entra-auth", """
+linked = plan.context.get("pending_user")
+user = sync_user(linked.attributes.get("ns8_username") if linked else "")
+if not user or user.pk != linked.pk or not user.is_active:
+    return False
+plan.context["pending_user"] = user
+return True
+""")
+    enroll_flow = ensure_flow(f"ns8-{slug}-entra-enrollment", f"{domain} Entra ID enrollment", "enrollment",
+                              [(10, deny_stage, enroll_policy), (100, login_stage, None)])
+    auth_flow = ensure_flow(f"ns8-{slug}-entra-authentication", f"{domain} Entra ID login", "authentication",
+                            [(10, deny_stage, auth_policy), (100, login_stage, None)])
+    tenant = entra["tenant_id"]
+    entra_slug = f"entra-{slug}"
+    ensure("/sources/oauth/", {"slug": entra_slug}, {
+        "name": f"{domain} Entra ID",
+        "slug": entra_slug,
+        "provider_type": "entraid",
+        "consumer_key": entra["client_id"],
+        "consumer_secret": entra["client_secret"],
+        "authorization_url": f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize",
+        "access_token_url": f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+        "profile_url": "https://graph.microsoft.com/v1.0/me",
+        "oidc_jwks_url": f"https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys",
+        "enrollment_flow": enroll_flow,
+        "authentication_flow": auth_flow,
+        "user_matching_mode": "identifier",
+        "user_path_template": f"ns8/{domain}",
+    }, key="slug")
+    sources.append(find("/sources/oauth/", slug=entra_slug)["pk"])
+    log(f"Entra ID source {entra_slug}: redirect URI https://{host}/source/oauth/callback/{entra_slug}/")
+elif state["domains"][domain].get("entra_source"):
+    sources.append(state["domains"][domain]["entra_source"])
+if sources:
+    state["domains"][domain]["entra_source"] = sources[0]
+    save_state(state)
+    api("PATCH", f"/stages/identification/{ident_stage}/", {"sources": sources})
+
+flow_slug = f"ns8-{slug}-authentication"
+flow_pk = ensure_flow(flow_slug, f"{domain} login", "authentication", [
+    (10, ident_stage, None),
+    (15, deny_stage, pending_policy),
+    (20, password_stage, None),
+    (100, login_stage, None),
+])
 
 # Users can set a local Authentik password (default password change
 # flow) or create app passwords: the default authentication flow accepts
@@ -281,7 +371,7 @@ authz_flow = find("/flows/instances/", slug="default-provider-authorization-impl
 inval_flow = find("/flows/instances/", slug="default-provider-invalidation-flow")["pk"]
 
 
-def ensure_app(app_slug, redirect_uris):
+def ensure_app(app_slug, redirect_uris, federation=()):
     """OAuth2 provider and application of the user domain"""
     dom = state["domains"][domain]
     creds = dom.setdefault("clients", {}).setdefault(app_slug, {
@@ -304,6 +394,9 @@ def ensure_app(app_slug, redirect_uris):
         "include_claims_in_id_token": True,
         "issuer_mode": "per_provider",
         "sub_mode": "hashed_user_id",
+        # Introspection: the listed providers may introspect the tokens of
+        # this provider (and use their JWTs to get tokens of it)
+        "jwt_federation_providers": list(federation),
     })
     ensure("/core/applications/", {"slug": app_slug}, {
         "name": app_slug, "slug": app_slug, "provider": provider_pk,
@@ -312,10 +405,17 @@ def ensure_app(app_slug, redirect_uris):
     app_pk = find("/core/applications/", slug=app_slug)["pk"]
     if not bound(access_policy, app_pk):
         api("POST", "/policies/bindings/", {"policy": access_policy, "target": app_pk, "order": 0})
-    return {"slug": app_slug, "issuer": f"https://{host}/application/o/{app_slug}/", **creds}
+    return {"slug": app_slug, "provider": provider_pk, "issuer": f"https://{host}/application/o/{app_slug}/", **creds}
 
 
-apps = [ensure_app(f"{slug}-test", ["https://localhost/callback"])]
+# The mail module (Dovecot) introspects the tokens of webmail clients:
+# the webmail provider lists the mail provider
+mail = ensure_app(f"{slug}-mail", ["https://localhost/callback"])
+apps = [
+    ensure_app(f"{slug}-test", ["https://localhost/callback"]),
+    mail,
+    ensure_app(f"{slug}-webmail", ["https://localhost/callback"], federation=[mail["provider"]]),
+]
 state["domains"][domain].update(flow=flow_slug, source=source_slug)
 save_state(state)
 

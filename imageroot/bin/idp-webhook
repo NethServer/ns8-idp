@@ -5,13 +5,153 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-# Spike stub, replaced by the account provisioning webhook.
+# Called by the Entra ID enrollment policy of Authentik, before the
+# federated user is linked:
+#
+#   POST /provision {"domain", "alias", "external_id", "upn",
+#                    "display_name", "mail"}
+#
+# - finds the account in the user domain by its federated account marker
+#   (employeeType = IdP alias, employeeNumber = user ID at the IdP, the
+#   Entra ID oid);
+# - otherwise creates it with the add-user action of the account
+#   provider, and writes the marker with the service account of the
+#   module;
+# - answers {"user": <user name in the user domain>}.
+#
+# An account with the same user name but without the marker is not
+# converted: the webhook answers an error, and the policy refuses the
+# login. The server runs one request at a time: agent.tasks.run() works
+# only in the main thread, and it prevents duplicate accounts.
 
+import hmac
 import http.server
+import json
 import os
+import re
+import sys
+
+import agent
+import agent.ldapproxy
+import cluster.userdomains
+import ldap3
+from ldap3.utils.conv import escape_filter_chars
+
+STATE = "authentik.json"
+
+
+def log(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+class Refused(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def load_state():
+    with open(STATE) as fp:
+        return json.load(fp)
+
+
+def domain_provider(domain):
+    rdb = agent.redis_connect(use_replica=True)
+    return cluster.userdomains.list_domains(rdb)[domain]["providers"][0]["id"]
+
+
+def user_name_of(upn):
+    """The local part of the UPN, with the characters allowed by add-user"""
+    local = re.sub(r"[^-._a-z0-9]", "", upn.split("@", 1)[0].lower())
+    if not re.match(r"^[a-z][-._a-z0-9]*$", local):
+        raise Refused(422, f"cannot derive a user name from {upn!r}")
+    # sAMAccountName is at most 20 characters
+    return local[:20]
+
+
+def find_one(conn, base_dn, ldap_filter):
+    conn.search(base_dn, ldap_filter, attributes=["sAMAccountName", "employeeType", "employeeNumber"])
+    if len(conn.entries) > 1:
+        raise Refused(409, f"several accounts match {ldap_filter}")
+    return conn.entries[0] if conn.entries else None
+
+
+def provision(req, state):
+    domain = req.get("domain", "")
+    alias = req.get("alias", "")
+    external_id = req.get("external_id", "")
+    upn = req.get("upn", "")
+    account = state.get("domains", {}).get(domain, {}).get("service_account")
+    if not account:
+        raise Refused(422, f"no service account in user domain {domain!r}")
+    if not alias or not external_id or not upn:
+        raise Refused(422, "alias, external_id and upn are required")
+    ldp = agent.ldapproxy.Ldapproxy().get_domain(domain)
+    conn = ldap3.Connection(ldap3.Server(ldp["host"], port=int(ldp["port"]), get_info=ldap3.NONE),
+                            user=account["bind_dn"], password=account["password"],
+                            auto_bind=True, raise_exceptions=True)
+    base_dn = ldp["base_dn"]
+    try:
+        entry = find_one(conn, base_dn, "(&(objectClass=user)(objectCategory=person)"
+                         f"(employeeType={escape_filter_chars(alias)})"
+                         f"(employeeNumber={escape_filter_chars(external_id)}))")
+        if entry:
+            user = str(entry.sAMAccountName)
+            log(f"{alias} user {external_id} is linked to the existing account {user}@{domain}")
+            return {"user": user, "created": False}
+        user = user_name_of(upn)
+        if find_one(conn, base_dn, f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(user)}))"):
+            raise Refused(409, f"account {user}@{domain} exists and is not linked to {alias} user {external_id}")
+        data = {"user": user, "display_name": req.get("display_name") or user, "locked": False}
+        if "@" in (req.get("mail") or ""):
+            data["mail"] = req["mail"]
+        log(f"Creating account {user}@{domain} for {alias} user {external_id}")
+        response = agent.tasks.run(agent_id=f"module/{domain_provider(domain)}", action="add-user",
+                                   data=data, extra={"isNotificationHidden": True})
+        if response["exit_code"] != 0:
+            raise Refused(502, f"add-user {user} failed: {response.get('error') or response.get('output')}")
+        entry = find_one(conn, base_dn, f"(&(objectClass=user)(sAMAccountName={escape_filter_chars(user)}))")
+        if not entry:
+            raise Refused(502, f"account {user}@{domain} not found after add-user")
+        conn.modify(entry.entry_dn, {
+            "employeeType": [(ldap3.MODIFY_REPLACE, [alias])],
+            "employeeNumber": [(ldap3.MODIFY_REPLACE, [external_id])],
+        })
+        log(f"Account {user}@{domain} created with the {alias} marker")
+        return {"user": user, "created": True}
+    finally:
+        conn.unbind()
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
+
+    def reply(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
-        self.send_error(404)
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        try:
+            state = load_state()
+            token = state.get("webhook_token", "")
+            if not token or not hmac.compare_digest(self.headers.get("X-NS8-Token", ""), token):
+                raise Refused(401, "invalid token")
+            if self.path != "/provision":
+                raise Refused(404, "unknown path")
+            self.reply(200, provision(json.loads(body), state))
+        except Refused as ex:
+            log(f"Refused ({ex.status}): {ex}")
+            self.reply(ex.status, {"error": str(ex)})
+        except Exception as ex:
+            log(f"Error: {ex!r}")
+            self.reply(500, {"error": "internal error"})
+
+    def log_message(self, fmt, *args):
+        log(fmt % args)
+
 
 http.server.HTTPServer(("127.0.0.1", int(os.environ["IDP_WEBHOOK_PORT"])), Handler).serve_forever()
