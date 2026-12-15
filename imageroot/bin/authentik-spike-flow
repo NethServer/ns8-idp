@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Spike: run any flow through the executor API, with the browser session
+# of authentik-spike-login (cookies), and answer its stages.
+#
+#   runagent -m idp2 authentik-spike-flow <<'EOF'
+#   {"flow": "default-password-change", "session": true,
+#    "answers": {"ak-stage-prompt": {"password": "x", "password_repeat": "x"}}}
+#   EOF
+
+import http.cookiejar
+import json
+import os
+import pickle
+import secrets
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+request = json.load(sys.stdin)
+base = f"https://{os.environ['IDP_HOSTNAME']}"
+COOKIES = "spike-login.cookies"
+jar = http.cookiejar.CookieJar()
+if request.get("session") and os.path.exists(COOKIES):
+    with open(COOKIES, "rb") as fp:
+        for c in pickle.load(fp):
+            jar.set_cookie(c)
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+
+def http_req(method, path, data=None):
+    hdrs = {"Accept": "application/json", "Referer": base + "/"}
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    csrf = next((c.value for c in jar if c.name == "authentik_csrf"), None)
+    if csrf:
+        hdrs["X-authentik-CSRF"] = csrf
+    req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data is not None else None,
+                                 method=method, headers=hdrs)
+    try:
+        with opener.open(req, timeout=60) as resp:
+            raw = resp.read()
+            try:
+                return resp.status, json.loads(raw or b"null")
+            except ValueError:
+                return resp.status, raw[:200].decode(errors="replace")
+    except urllib.error.HTTPError as ex:
+        return ex.code, ex.read().decode(errors="replace")[:500]
+
+
+# Django CSRF double submit: the client chooses the cookie value and
+# sends it in the header too
+csrf_value = secrets.token_hex(16)
+jar.set_cookie(http.cookiejar.Cookie(0, "authentik_csrf", csrf_value, None, False, os.environ["IDP_HOSTNAME"],
+                                     False, False, "/", True, True, None, False, None, None, {}))
+path = f"/api/v3/flows/executor/{request['flow']}/?" + urllib.parse.urlencode({"query": request.get("query", "")})
+status, ch = http_req("GET", path)
+trace = []
+for _ in range(10):
+    if status != 200 or not isinstance(ch, dict):
+        trace.append({"status": status, "body": ch})
+        break
+    comp = ch.get("component")
+    trace.append({"component": comp, "errors": ch.get("response_errors"),
+                  "message": ch.get("error_message") or ch.get("flow_info", {}).get("title"),
+                  "fields": [f.get("field_key") for f in ch.get("fields", [])] or None,
+                  "to": ch.get("to")})
+    if comp not in request.get("answers", {}) or ch.get("response_errors"):
+        break
+    status, ch = http_req("POST", path, {"component": comp, **request["answers"][comp]})
+with open(COOKIES, "wb") as fp:
+    pickle.dump(list(jar), fp)
+status, me = http_req("GET", "/api/v3/core/users/me/")
+trace.append({"me": me["user"]["username"] if isinstance(me, dict) else f"HTTP {status}"})
+json.dump(trace, sys.stdout)
+print()

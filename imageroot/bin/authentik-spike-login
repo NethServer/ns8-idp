@@ -60,7 +60,7 @@ trace = []
 def http(method, url, data=None, headers=None, form=False):
     if not url.startswith("http"):
         url = base + url
-    hdrs = {"Accept": "application/json", **(headers or {})}
+    hdrs = {"Accept": "application/json", "Referer": base + "/", **(headers or {})}
     body = None
     if data is not None:
         if form:

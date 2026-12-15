@@ -137,13 +137,35 @@ ident_stage = ensure("/stages/identification/", {"name": f"ns8-{slug}-identifica
 })
 login_stage = find("/stages/user_login/", name="default-authentication-login")["pk"]
 
-pending_expr = f'''
+# The scheduled LDAP sync runs every 2 hours: the policy also synchronizes
+# the typed user now, with the internal synchronizer of the source, so
+# new, renamed and disabled accounts are current at login.
+pending_expr = '''
 from authentik.core.models import User
+from authentik.sources.ldap.models import LDAPSource
+from authentik.sources.ldap.sync.users import UserLDAPSynchronizer
+from ldap3 import ALL_ATTRIBUTES, ALL_OPERATIONAL_ATTRIBUTES
+from ldap3.utils.conv import escape_filter_chars
+
+class SyncTask:
+    def info(self, *args, **kwargs):
+        pass
+    warning = error = info
+
 plan = request.context.get("flow_plan")
 typed = plan.context.get("pending_user")
 name = (typed.username if typed else "").strip()
-name = name.removesuffix("@{domain}").lower()
-user = User.objects.filter(username__iexact=name + "@{domain}", attributes__ns8_domain="{domain}").first()
+name = name.removesuffix("@@DOMAIN@").lower()
+if name and "@" not in name:
+    source = LDAPSource.objects.get(slug="@SOURCE@")
+    syncer = UserLDAPSynchronizer(source, SyncTask())
+    flt = "(&" + source.user_object_filter + "(@USERATTR@=" + escape_filter_chars(name) + "))"
+    for page in syncer.search_paginator(syncer.base_dn_users, flt, attributes=[
+            ALL_ATTRIBUTES, ALL_OPERATIONAL_ATTRIBUTES, source.object_uniqueness_field]):
+        syncer.sync(page)
+user = User.objects.filter(username__iexact=name + "@@DOMAIN@", attributes__ns8_domain="@DOMAIN@").first()'''
+pending_expr = pending_expr.replace("@DOMAIN@", domain).replace("@SOURCE@", f"ldap-{slug}").replace(
+    "@USERATTR@", user_attr) + '''
 if not user or not user.is_active:
     ak_message("Failed to authenticate.")
     return False
@@ -209,6 +231,28 @@ for order, stage, kwargs in [
         api("POST", "/policies/bindings/", {"policy": pending_policy, "target": binding["policybindingmodel_ptr_id"],
                                             "order": 0, "negate": True})
 log(f"Flow {flow_slug}")
+
+# Users can set a local Authentik password (default password change
+# flow) or create app passwords: the default authentication flow accepts
+# them, also after the account is locked in LDAP. Only users outside the
+# user domains (akadmin) may complete that flow: a deny stage after the
+# password stage, with a negated policy, so that a policy error denies.
+local_policy = ensure("/policies/expression/", {"name": "ns8-local-user"}, {
+    "name": "ns8-local-user",
+    "expression": '''
+user = request.context["flow_plan"].context.get("pending_user")
+return bool(user and user.pk and not user.attributes.get("ns8_domain"))
+''',
+}, key="pk")
+default_flow = find("/flows/instances/", slug="default-authentication-flow")["pk"]
+guard = find("/flows/bindings/", target=default_flow, order=25)
+if not guard:
+    api("POST", "/flows/bindings/", {"target": default_flow, "stage": deny_stage, "order": 25,
+                                     "evaluate_on_plan": False, "re_evaluate_policies": True})
+    guard = find("/flows/bindings/", target=default_flow, order=25)
+if not bound(local_policy, guard["pk"]):
+    api("POST", "/policies/bindings/", {"policy": local_policy, "target": guard["policybindingmodel_ptr_id"],
+                                        "order": 0, "negate": True})
 
 # Claims: plain user name and ldap_uuid of the user domain
 profile_mapping = ensure("/propertymappings/provider/scope/", {"name": "ns8 profile"}, {
