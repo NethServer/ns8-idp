@@ -4,13 +4,16 @@
 #
 
 #
-# The idp pod holds the network namespace shared by the Keycloak and
-# PostgreSQL containers. Only the Keycloak HTTP port is published.
+# The idp pod holds the network namespace shared by the Authentik server,
+# worker and PostgreSQL containers. It publishes the Authentik HTTP port
+# on the host loopback interface. With "-T", pasta forwards the pod
+# loopback port of the webhook to the host, where idp-webhook.service
+# listens.
 #
 [Unit]
-Description=IdP pod (Keycloak and PostgreSQL)
-Wants=postgres.service keycloak.service
-Before=postgres.service keycloak-init.service keycloak.service
+Description=IdP pod (Authentik and PostgreSQL)
+Wants=postgres.service authentik-server.service authentik-worker.service idp-webhook.service
+Before=postgres.service authentik-server.service authentik-worker.service
 
 [Service]
 Environment=PODMAN_SYSTEMD_UNIT=%n
@@ -23,8 +26,8 @@ ExecStartPre=/usr/bin/podman pod create \
     --infra-conmon-pidfile=%t/idp.pid \
     --pod-id-file=%t/idp.pod-id \
     --name=%N \
-    --network=pasta \
-    --publish=127.0.0.1:${TCP_PORT}:8080 \
+    --network=pasta:-T,${IDP_WEBHOOK_PORT} \
+    --publish=127.0.0.1:${TCP_PORT}:9000 \
     --replace
 ExecStart=/usr/bin/podman pod start --pod-id-file=%t/idp.pod-id
 ExecStop=/usr/bin/podman pod stop --ignore --pod-id-file=%t/idp.pod-id -t 10

@@ -1,0 +1,44 @@
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+#
+# Authentik server. The server applies the database migrations and, at
+# the first start, the bootstrap password and token of akadmin.
+#
+[Unit]
+Description=Authentik server
+BindsTo=idp.service
+After=idp.service postgres.service
+Requires=postgres.service
+
+[Service]
+Environment=PODMAN_SYSTEMD_UNIT=%n
+EnvironmentFile=%E/state/environment
+WorkingDirectory=%E/state
+Restart=always
+TimeoutStartSec=300
+ExecStartPre=/bin/rm -f %t/authentik-server.ctr-id
+ExecStart=/usr/bin/podman run \
+    --detach \
+    --sdnotify=healthy \
+    --health-cmd='["ak", "healthcheck"]' \
+    --health-interval=30s \
+    --health-startup-cmd='["ak", "healthcheck"]' \
+    --health-startup-interval=5s \
+    --health-startup-retries=60 \
+    --cidfile=%t/authentik-server.ctr-id \
+    --cgroups=no-conmon \
+    --pod-id-file=%t/idp.pod-id \
+    --replace --name=%N \
+    --shm-size=512m \
+    --volume=data:/data:z \
+    --env-file=%E/etc/authentik.env \
+    --env-file=./passwords.env \
+    --env=AUTHENTIK_WEB__BASE_URL=https://${IDP_HOSTNAME} \
+    ${AUTHENTIK_IMAGE} server
+ExecStop=/usr/bin/podman stop --ignore --cidfile=%t/authentik-server.ctr-id -t 10
+ExecStopPost=/usr/bin/podman rm --ignore -f --cidfile=%t/authentik-server.ctr-id
+Type=notify
+NotifyAccess=all

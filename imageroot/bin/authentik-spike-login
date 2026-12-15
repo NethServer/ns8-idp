@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Spike: run the OIDC code flow of a test application without a browser,
+# through the flow executor API, and print the token claims.
+#
+#   runagent -m idp2 authentik-spike-login <<'EOF'
+#   {"domain": "ad1.test", "username": "alice", "password": "..."}
+#   EOF
+#
+# Options: "app_domain" (user domain of the application, default:
+# domain), "app" (application slug, default <app_domain>-test),
+# "introspect" (client that introspects the access token, as
+# {"domain": ..., "app": ...}), "scope" (extra scopes), "session"
+# (reuse the cookies of the previous run, to test SSO).
+
+import base64
+import http.cookiejar
+import json
+import os
+import pickle
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+request = json.load(sys.stdin)
+host = os.environ["IDP_HOSTNAME"]
+base = f"https://{host}"
+app_domain = request.get("app_domain", request["domain"])
+app = request.get("app", app_domain.replace(".", "-") + "-test")
+with open("authentik.json") as fp:
+    state = json.load(fp)
+client = state["domains"][app_domain]["clients"][app]
+redirect_uri = request.get("redirect_uri", "https://localhost/callback")
+COOKIES = "spike-login.cookies"
+
+jar = http.cookiejar.CookieJar()
+if request.get("session") and os.path.exists(COOKIES):
+    with open(COOKIES, "rb") as fp:
+        for c in pickle.load(fp):
+            jar.set_cookie(c)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), NoRedirect)
+trace = []
+
+
+def http(method, url, data=None, headers=None, form=False):
+    if not url.startswith("http"):
+        url = base + url
+    hdrs = {"Accept": "application/json", **(headers or {})}
+    body = None
+    if data is not None:
+        if form:
+            body = urllib.parse.urlencode(data).encode()
+            hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+        else:
+            body = json.dumps(data).encode()
+            hdrs["Content-Type"] = "application/json"
+    csrf = next((c.value for c in jar if c.name == "authentik_csrf"), None)
+    if csrf:
+        hdrs["X-authentik-CSRF"] = csrf
+        hdrs["X-CSRFToken"] = csrf
+    req = urllib.request.Request(url, data=body, method=method, headers=hdrs)
+    try:
+        resp = opener.open(req, timeout=60)
+        return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as ex:
+        return ex.code, dict(ex.headers), ex.read()
+
+
+def save_cookies():
+    with open(COOKIES, "wb") as fp:
+        pickle.dump(list(jar), fp)
+
+
+def fail(msg, **extra):
+    save_cookies()
+    json.dump({"error": msg, "trace": trace, **extra}, sys.stdout, indent=2)
+    print()
+    sys.exit(1)
+
+
+def follow(url):
+    """GET the URL and its redirects on the IdP host. Return the flow
+    (slug, query) the browser would show, or the final redirect to the
+    application."""
+    for _ in range(10):
+        status, headers, body = http("GET", url)
+        trace.append(f"GET {urllib.parse.urlsplit(url).path} -> {status}")
+        if status in (301, 302, 303, 307, 308):
+            url = urllib.parse.urljoin(url if url.startswith("http") else base + url, headers["Location"])
+            if not url.startswith(base):
+                return ("app", url)
+            parts = urllib.parse.urlsplit(url)
+            if parts.path.startswith("/if/flow/"):
+                return ("flow", parts.path.split("/")[3], parts.query)
+            continue
+        fail(f"unexpected response {status}", body=body[:500].decode(errors="replace"))
+    fail("too many redirects")
+
+
+def run_flow(slug, query):
+    path = f"/api/v3/flows/executor/{slug}/?" + urllib.parse.urlencode({"query": query})
+    status, _, body = http("GET", path)
+    for _ in range(10):
+        ch = json.loads(body)
+        comp = ch.get("component")
+        trace.append(f"flow {slug}: {comp}")
+        if comp == "ak-stage-identification":
+            answer = {"uid_field": request["username"]}
+        elif comp == "ak-stage-password":
+            answer = {"password": request["password"]}
+        elif comp == "xak-flow-redirect":
+            return ch["to"]
+        elif comp == "ak-stage-access-denied":
+            fail("access denied", message=ch.get("error_message"), flow=slug)
+        else:
+            fail(f"unhandled stage {comp}", challenge=ch)
+        if ch.get("response_errors"):
+            fail("stage errors", errors=ch["response_errors"])
+        status, headers, body = http("POST", path, {"component": comp, **answer})
+        if status == 302:
+            # The executor answers with a redirect to the next challenge
+            status, _, body = http("GET", urllib.parse.urljoin(base + path, headers["Location"]))
+        if status != 200:
+            fail(f"flow POST {status}", body=body[:500].decode(errors="replace"))
+        ch2 = json.loads(body)
+        if ch2.get("component") == comp and ch2.get("response_errors"):
+            fail("stage errors", stage=comp, errors=ch2["response_errors"])
+    fail("flow did not end")
+
+
+def claims(jwt):
+    payload = jwt.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+
+t0 = time.time()
+scope = "openid profile email " + request.get("scope", "")
+url = "/application/o/authorize/?" + urllib.parse.urlencode({
+    "client_id": client["client_id"],
+    "redirect_uri": redirect_uri,
+    "response_type": "code",
+    "scope": scope.strip(),
+    "state": secrets.token_hex(8),
+})
+for _ in range(5):
+    step = follow(url)
+    if step[0] == "app":
+        break
+    url = run_flow(step[1], step[2])
+else:
+    fail("login did not complete")
+
+app_url = urllib.parse.urlsplit(step[1])
+params = dict(urllib.parse.parse_qsl(app_url.query))
+if "code" not in params:
+    fail("no code in the redirect", redirect=step[1])
+auth = base64.b64encode(f"{client['client_id']}:{client['client_secret']}".encode()).decode()
+status, _, body = http("POST", "/application/o/token/", {
+    "grant_type": "authorization_code",
+    "code": params["code"],
+    "redirect_uri": redirect_uri,
+}, headers={"Authorization": f"Basic {auth}"}, form=True)
+if status != 200:
+    fail(f"token {status}", body=body.decode(errors="replace"))
+tokens = json.loads(body)
+status, _, body = http("GET", "/application/o/userinfo/", headers={"Authorization": f"Bearer {tokens['access_token']}"})
+result = {
+    "elapsed": round(time.time() - t0, 3),
+    "trace": trace,
+    "id_token": claims(tokens["id_token"]),
+    "access_token": claims(tokens["access_token"]),
+    "userinfo": json.loads(body) if status == 200 else f"HTTP {status}",
+}
+
+if request.get("introspect"):
+    intro = request["introspect"]
+    ic = state["domains"][intro["domain"]]["clients"][intro["app"]]
+    iauth = base64.b64encode(f"{ic['client_id']}:{ic['client_secret']}".encode()).decode()
+    status, _, body = http("POST", "/application/o/introspect/", {"token": tokens["access_token"]},
+                           headers={"Authorization": f"Basic {iauth}"}, form=True)
+    result["introspection"] = json.loads(body) if status == 200 else f"HTTP {status}: {body[:300]!r}"
+
+save_cookies()
+json.dump(result, sys.stdout, indent=2)
+print()

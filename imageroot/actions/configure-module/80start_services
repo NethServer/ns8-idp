@@ -5,10 +5,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
-# If the control reaches this step, the service can be enabled and started
-
 set -e
 
 systemctl --user enable idp.service
 # List every unit: restarting the pod alone does not restart its containers
-systemctl --user restart idp.service postgres.service keycloak.service
+systemctl --user restart idp.service postgres.service authentik-server.service authentik-worker.service idp-webhook.service

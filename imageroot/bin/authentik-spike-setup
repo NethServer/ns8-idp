@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Spike: configure Authentik for one NS8 user domain. Idempotent.
+#
+#   runagent -m idp2 authentik-spike-setup <<'EOF'
+#   {"domain": "ad1.test"}
+#   EOF
+#
+# Authentik user names are unique in the whole installation, so the LDAP
+# source stores them as <user>@<domain>, and keeps the plain name in the
+# ns8_username attribute. Each user domain has:
+#
+# - an LDAP source (ldapproxy), synchronized by the worker;
+# - an authentication flow: the user types the plain user name, a policy
+#   picks the account of this domain, the password stage binds to LDAP;
+# - an access policy, bound to each application of the domain;
+# - a test OAuth2 application, whose provider uses that flow.
+
+import json
+import os
+import secrets
+import sys
+
+import agent
+import agent.ldapproxy
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "pypkg"))
+from authentik import api, ensure, find, log, wait_ready  # noqa: E402
+
+STATE = "authentik.json"
+
+request = json.load(sys.stdin)
+domain = request["domain"]
+slug = domain.replace(".", "-")
+host = os.environ["IDP_HOSTNAME"]
+
+
+def load_state():
+    try:
+        with open(STATE) as fp:
+            return json.load(fp)
+    except FileNotFoundError:
+        return {}
+
+
+def save_state(data):
+    with agent.safe_open(STATE, "w") as fp:
+        json.dump(data, fp, indent=2)
+
+
+state = load_state()
+state.setdefault("domains", {}).setdefault(domain, {})
+agent.bind_user_domains(sorted(set(state["domains"])))
+save_state(state)
+wait_ready()
+
+ldp = agent.ldapproxy.Ldapproxy().get_domain(domain)
+is_ad = ldp["schema"] == "ad"
+
+# LDAP mapping of the users: every attribute in one mapping
+if is_ad:
+    user_attr, uuid_expr = "sAMAccountName", 'str(list_flatten(ldap.get("objectGUID"))).strip("{}").upper()'
+    user_filter = "(&(objectClass=user)(!(objectClass=computer)))"
+    uniq = "objectGUID"
+else:
+    user_attr, uuid_expr = "uid", 'str(list_flatten(ldap.get("entryUUID")))'
+    user_filter = "(objectClass=posixAccount)"
+    uniq = "entryUUID"
+hidden = ldp.get("hidden_users", [])
+mapping_expr = f'''
+name = str(list_flatten(ldap.get("{user_attr}")))
+if name in {hidden!r}:
+    raise SkipObject
+return {{
+    "username": name + "@{domain}",
+    "name": list_flatten(ldap.get("displayName")) or name,
+    "email": list_flatten(ldap.get("mail")) or "",
+    "path": "ns8/{domain}",
+    "attributes": {{
+        "ns8_domain": "{domain}",
+        "ns8_username": name,
+        "ns8_ldap_uuid": {uuid_expr},
+        "ns8_federated": list_flatten(ldap.get("employeeType")) or "",
+    }},
+}}
+'''
+mapping_pk = ensure("/propertymappings/source/ldap/", {"name": f"ns8 {domain} user"}, {
+    "name": f"ns8 {domain} user",
+    "expression": mapping_expr,
+}, key="pk")
+
+# The LDAP source. cluster-localnode is the node address in the
+# /etc/hosts of the containers.
+source_slug = f"ldap-{slug}"
+ensure("/sources/ldap/", {"slug": source_slug}, {
+    "name": f"{domain} accounts",
+    "slug": source_slug,
+    "server_uri": f"ldap://cluster-localnode:{ldp['port']}",
+    "bind_cn": ldp["bind_dn"],
+    "bind_password": ldp["bind_password"],
+    "base_dn": ldp["base_dn"],
+    "additional_user_dn": "",
+    "additional_group_dn": "",
+    "user_object_filter": user_filter,
+    "group_object_filter": "(objectClass=group)" if is_ad else "(objectClass=posixGroup)",
+    "object_uniqueness_field": uniq,
+    "user_property_mappings": [mapping_pk],
+    "sync_users": True,
+    "sync_groups": False,
+    "sync_users_password": False,
+    "password_login_update_internal_password": False,
+    "delete_not_found_objects": True,
+    "user_path_template": f"ns8/{domain}",
+}, key="slug")
+log(f"LDAP source {source_slug}")
+
+# Password check by LDAP bind only: no local Authentik passwords
+password_stage = ensure("/stages/password/", {"name": "ns8-password-ldap"}, {
+    "name": "ns8-password-ldap",
+    "backends": ["authentik.sources.ldap.auth.LDAPBackend"],
+    "failed_attempts_before_cancel": 5,
+})
+ident_stage = ensure("/stages/identification/", {"name": f"ns8-{slug}-identification"}, {
+    "name": f"ns8-{slug}-identification",
+    "user_fields": ["username"],
+    # Typed names never match (they lack the @domain suffix): continue
+    # with a placeholder user, replaced by the policy below
+    "pretend_user_exists": True,
+    "show_matched_user": True,
+    "sources": request.get("sources", []),
+    "show_source_labels": True,
+})
+login_stage = find("/stages/user_login/", name="default-authentication-login")["pk"]
+
+pending_expr = f'''
+from authentik.core.models import User
+plan = request.context.get("flow_plan")
+typed = plan.context.get("pending_user")
+name = (typed.username if typed else "").strip()
+name = name.removesuffix("@{domain}").lower()
+user = User.objects.filter(username__iexact=name + "@{domain}", attributes__ns8_domain="{domain}").first()
+if not user or not user.is_active:
+    ak_message("Failed to authenticate.")
+    return False
+if user.attributes.get("ns8_federated"):
+    # Federated accounts log in only through their identity provider
+    ak_message("Failed to authenticate.")
+    return False
+plan.context["pending_user"] = user
+return True
+'''
+pending_policy = ensure("/policies/expression/", {"name": f"ns8-{slug}-pending-user"}, {
+    "name": f"ns8-{slug}-pending-user",
+    "expression": pending_expr,
+}, key="pk")
+
+def bound(policy, target):
+    res = api("GET", "/policies/bindings/", params={"policy": policy, "page_size": 100})["results"]
+    return any(b["target"] == target for b in res)
+
+
+flow_slug = f"ns8-{slug}-authentication"
+flow = find("/flows/instances/", slug=flow_slug)
+if not flow:
+    flow = api("POST", "/flows/instances/", {
+        "name": f"{domain} login",
+        "slug": flow_slug,
+        "title": f"{domain} login",
+        "designation": "authentication",
+        "authentication": "none",
+    })
+flow_pk = flow["pk"]
+# A stage whose binding policies fail is skipped, not denied: a policy
+# on the password stage would let a refused user log in without a
+# password. The policy runs on a deny stage instead, negated: the flow
+# stops when the policy refuses the user. The password stage has no
+# policy, so it always runs.
+deny_stage = ensure("/stages/deny/", {"name": "ns8-deny"}, {
+    "name": "ns8-deny",
+    "deny_message": "Failed to authenticate.",
+})
+for order, stage, kwargs in [
+    (10, ident_stage, {}),
+    (15, deny_stage, {"evaluate_on_plan": False, "re_evaluate_policies": True}),
+    (20, password_stage, {"evaluate_on_plan": True, "re_evaluate_policies": False}),
+    (100, login_stage, {}),
+]:
+    binding = find("/flows/bindings/", target=flow_pk, order=order)
+    data = {"target": flow_pk, "stage": stage, "order": order, **kwargs}
+    if binding:
+        api("PATCH", f"/flows/bindings/{binding['pk']}/", data)
+    else:
+        api("POST", "/flows/bindings/", data)
+        # The POST answer has another pk than the list: policies bind to
+        # the pk of the list
+        binding = find("/flows/bindings/", target=flow_pk, order=order)
+    # Only the deny stage has policies
+    # (the target filter of the list wants another ID: filter here)
+    for pb in api("GET", "/policies/bindings/", params={"page_size": 500})["results"]:
+        if pb["target"] == binding["pk"] and order != 15:
+            api("DELETE", f"/policies/bindings/{pb['pk']}/")
+    if order == 15 and not bound(pending_policy, binding["pk"]):
+        # Created with the policy binding model ID, listed with the pk
+        api("POST", "/policies/bindings/", {"policy": pending_policy, "target": binding["policybindingmodel_ptr_id"],
+                                            "order": 0, "negate": True})
+log(f"Flow {flow_slug}")
+
+# Claims: plain user name and ldap_uuid of the user domain
+profile_mapping = ensure("/propertymappings/provider/scope/", {"name": "ns8 profile"}, {
+    "name": "ns8 profile",
+    "scope_name": "profile",
+    "description": "User name and ldap_uuid of the NS8 user domain",
+    "expression": '''
+return {
+    "name": request.user.name,
+    "preferred_username": request.user.attributes.get("ns8_username", request.user.username),
+    "ldap_uuid": request.user.attributes.get("ns8_ldap_uuid"),
+    "ns8_domain": request.user.attributes.get("ns8_domain"),
+}
+''',
+}, key="pk")
+std = {m["managed"]: m["pk"] for m in api("GET", "/propertymappings/provider/scope/", params={"page_size": 100})["results"]
+       if m.get("managed")}
+
+access_policy = ensure("/policies/expression/", {"name": f"ns8-{slug}-members"}, {
+    "name": f"ns8-{slug}-members",
+    "expression": f'return request.user.attributes.get("ns8_domain") == "{domain}"',
+}, key="pk")
+
+signing_key = find("/crypto/certificatekeypairs/", has_key="true", name="authentik Self-signed Certificate")["pk"]
+authz_flow = find("/flows/instances/", slug="default-provider-authorization-implicit-consent")["pk"]
+inval_flow = find("/flows/instances/", slug="default-provider-invalidation-flow")["pk"]
+
+
+def ensure_app(app_slug, redirect_uris):
+    """OAuth2 provider and application of the user domain"""
+    dom = state["domains"][domain]
+    creds = dom.setdefault("clients", {}).setdefault(app_slug, {
+        "client_id": f"{app_slug}-{secrets.token_hex(4)}",
+        "client_secret": secrets.token_urlsafe(32),
+    })
+    save_state(state)
+    provider_pk = ensure("/providers/oauth2/", {"name": app_slug}, {
+        "name": app_slug,
+        "authorization_flow": authz_flow,
+        "invalidation_flow": inval_flow,
+        "authentication_flow": flow_pk,
+        "client_type": "confidential",
+        "grant_types": ["authorization_code", "refresh_token"],
+        **creds,
+        "redirect_uris": [{"matching_mode": "strict", "url": u} for u in redirect_uris],
+        "property_mappings": [std["goauthentik.io/providers/oauth2/scope-openid"],
+                              std["goauthentik.io/providers/oauth2/scope-email"], profile_mapping],
+        "signing_key": signing_key,
+        "include_claims_in_id_token": True,
+        "issuer_mode": "per_provider",
+        "sub_mode": "hashed_user_id",
+    })
+    ensure("/core/applications/", {"slug": app_slug}, {
+        "name": app_slug, "slug": app_slug, "provider": provider_pk,
+    }, key="slug")
+    # Applications are addressed by slug; policies bind to their pk
+    app_pk = find("/core/applications/", slug=app_slug)["pk"]
+    if not bound(access_policy, app_pk):
+        api("POST", "/policies/bindings/", {"policy": access_policy, "target": app_pk, "order": 0})
+    return {"slug": app_slug, "issuer": f"https://{host}/application/o/{app_slug}/", **creds}
+
+
+apps = [ensure_app(f"{slug}-test", ["https://localhost/callback"])]
+state["domains"][domain].update(flow=flow_slug, source=source_slug)
+save_state(state)
+
+# Run the user synchronization now, instead of waiting for the schedule
+for sched in api("GET", "/tasks/schedules/", params={"page_size": 100})["results"]:
+    if "ldap" in sched.get("actor_name", "") and sched.get("rel_obj_id") in (source_slug, None):
+        log(f"Schedule {sched['actor_name']} {sched.get('rel_obj_id')} {sched.get('crontab')}")
+        if sched.get("rel_obj_id") == source_slug or "sync" in sched["actor_name"]:
+            api("POST", f"/tasks/schedules/{sched['id']}/send/")
+
+json.dump({"domain": domain, "flow": flow_slug, "apps": apps}, sys.stdout, indent=2)

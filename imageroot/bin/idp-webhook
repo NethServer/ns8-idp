@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+
+#
+# Copyright (C) 2026 Nethesis S.r.l.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+
+# Spike stub, replaced by the account provisioning webhook.
+
+import http.server
+import os
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.send_error(404)
+
+http.server.HTTPServer(("127.0.0.1", int(os.environ["IDP_WEBHOOK_PORT"])), Handler).serve_forever()

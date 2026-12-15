@@ -7,7 +7,7 @@
 Description=PostgreSQL server
 BindsTo=idp.service
 After=idp.service
-Before=keycloak-init.service keycloak.service
+Before=authentik-server.service authentik-worker.service
 
 [Service]
 Environment=PODMAN_SYSTEMD_UNIT=%n
@@ -15,8 +15,6 @@ EnvironmentFile=%E/state/environment
 WorkingDirectory=%E/state
 Restart=always
 ExecStartPre=/bin/rm -f %t/postgres.ctr-id
-# The server sends the readiness notification itself: the Debian-based
-# image is built with systemd support.
 ExecStart=/usr/bin/podman run \
     --detach \
     --sdnotify=container \
@@ -25,8 +23,8 @@ ExecStart=/usr/bin/podman run \
     --pod-id-file=%t/idp.pod-id \
     --replace --name=%N \
     --volume=pgdata:/var/lib/postgresql \
-    --env=POSTGRES_USER=keycloak \
-    --env=POSTGRES_DB=keycloak \
+    --env=POSTGRES_USER=authentik \
+    --env=POSTGRES_DB=authentik \
     --env-file=./passwords.env \
     ${POSTGRES_IMAGE} \
         postgres -c listen_addresses=127.0.0.1
