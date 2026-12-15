@@ -1,0 +1,14 @@
+# usage (on rl2): llng-token.sh user password [client] [scope]  -> claims of ID/access token, userinfo, introspection
+U=$1 PW=$2 CL=${3:-test} SC=${4:-openid profile email}
+SECRET=$(cat /root/llng-$CL-rp.secret 2>/dev/null || cat /root/llng-test-rp.secret)
+P=https://idp2.dp.nethserver.net
+dec() { cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo; }
+r=$(curl -sk -u "$CL:$SECRET" -d grant_type=password --data-urlencode "username=$U" --data-urlencode "password=$PW" --data-urlencode "scope=$SC" $P/oauth2/token)
+echo "$r" | jq -c 'del(.access_token,.id_token,.refresh_token) + {has_at:(.access_token!=null)}'
+AT=$(echo "$r" | jq -r .access_token); IT=$(echo "$r" | jq -r .id_token)
+[ "$AT" = null ] && exit 1
+echo "id_token: $(echo $IT | dec | jq -c .)"
+echo "access_token: $(echo $AT | dec | jq -c .)"
+echo "userinfo: $(curl -sk -H "Authorization: Bearer $AT" $P/oauth2/userinfo | jq -c .)"
+echo "introspect(by $CL): $(curl -sk -u "$CL:$SECRET" --data-urlencode "token=$AT" $P/oauth2/introspect | jq -c .)"
+echo "$AT" > /root/llng-last-at

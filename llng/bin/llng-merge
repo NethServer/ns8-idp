@@ -1,0 +1,5 @@
+# usage: llng-merge.sh < json   -> merge JSON fragment into LL::NG config (values never echoed)
+f=$(mktemp); cat > $f; podman cp $f llng:/tmp/merge.json; podman exec llng chown www-data /tmp/merge.json; rm -f $f
+podman exec llng /usr/share/lemonldap-ng/bin/lemonldap-ng-cli -yes 1 merge /tmp/merge.json 2>&1 | grep -vE "\[(info|notice)\]|envUser|Status|^\s*\{\}|^\s*\];"
+podman exec llng rm -f /tmp/merge.json
+podman exec llng /usr/share/lemonldap-ng/bin/lemonldap-ng-cli update-cache >/dev/null 2>&1

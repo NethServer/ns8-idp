@@ -1,0 +1,5 @@
+# usage: llng-dump.sh key1 key2 ... : print keys of the latest LL::NG config as JSON
+podman exec -i llng perl -MJSON::PP -e '
+  opendir D, "/var/lib/lemonldap-ng/conf"; my ($f) = sort { $b <=> $a } map { /lmConf-(\d+)\.json/ ? $1 : () } readdir D;
+  local $/; open F, "/var/lib/lemonldap-ng/conf/lmConf-$f.json"; my $c = decode_json(<F>);
+  print "cfgNum $f\n"; for (@ARGV) { print "$_ = ", JSON::PP->new->canonical->allow_nonref->encode($c->{$_}), "\n" }' "$@"
