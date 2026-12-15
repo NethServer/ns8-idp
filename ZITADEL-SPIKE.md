@@ -377,6 +377,55 @@ How the spike does it:
   `https://<instance host>/idps/callback`), instance removal with the
   user domain.
 
+## Browser logins in virtual instances
+
+Cluster rebuilt on 2026-12-14 from the resume recipe. `ldap2.test` has
+its instance on `ejabberd1.dp.nethserver.net`, `ad1.test` (with Entra
+ID) on `webtop1.dp.nethserver.net`; the default instance on
+`idp1.dp.nethserver.net` holds no user domain.
+
+| Test | Result |
+|---|---|
+| Entra ID first login on `webtop1` | AD account `e.u1` created with the `entra` marker; ID token and userinfo: issuer `webtop1`, `preferred_username` `e.u1`, `ldap_uuid` equal to its `objectGUID` |
+| `alice@ldap2` with the "ldap2.test accounts" button | works |
+| `alice@ad1` and `carol@ldap2` (first login) typing the user name | work, with the patched Login V2 image only (see below) |
+
+Problems found and fixed:
+
+- **Instance host of Login V2 requests.** Login V2 sends the `Host`
+  header as `x-zitadel-instance-host`, and some of its internal requests
+  carry the container address (`idp:3000`): the instance was not found
+  (React error #441 in the browser). Other requests send only the
+  instance host. ZITADEL now tries the public host first, then the
+  instance host: `ZITADEL_INSTANCEHOSTHEADERS=x-zitadel-public-host,x-zitadel-instance-host`.
+- **Login V2 and LDAP users.** Typing a user name linked to an LDAP IdP
+  fails with "Unknown identity provider type"
+  ([zitadel#12210](https://github.com/zitadel/zitadel/issues/12210),
+  open since 2026-05, unfixed in v4.22.0; PR
+  [zitadel#12217](https://github.com/zitadel/zitadel/pull/12217) is
+  unreviewed and does not cover the login name step). With the missing
+  type mapping only, the login name step starts an external IdP flow,
+  which LDAP does not have, and ends on `/idps/callback...` (404).
+  `zitadel-login/` builds a Login V2 image whose `patch-ldap.js` adds the
+  mapping and redirects LDAP users to the LDAP form, like the IdP
+  buttons do. It patches compiled code: **for the spike only**, not for
+  production.
+- **Local passwords bypass the user domain.** Every user can open the
+  console self-service page (`/ui/console/users/me`) and set a local
+  ZITADEL password ([zitadel#10312](https://github.com/zitadel/zitadel/issues/10312)).
+  With the default login policy, ZITADEL then accepts it: a session was
+  created for `carol` with her local password while her account was
+  locked in OpenLDAP. With `allowUsernamePassword: false` in the login
+  policy of the organization, the session API refuses it ("Login with
+  Username / Password is not allowed"), and LDAP and Entra ID logins
+  still work. The setup now sets it, and updates existing policies.
+- The console still lets users edit their ZITADEL profile (name, mail):
+  those changes reach the tokens until the next login, when the LDAP
+  IdP updates the user again. A production module should keep the
+  console away from the instance hosts of the user domains.
+- Right after a user is created, the session API may answer "User could
+  not be found" for a second: `zitadel-spike-login` retries.
+
 ## Summary
 
 | Step | Result |
@@ -387,6 +436,7 @@ How the spike does it:
 | 4. Isolation between user domains | needs the project check on every project; user names collide across domains, or `preferred_username` gets a `@domain` suffix |
 | 5. Resources | about half the memory of Keycloak, faster start |
 | 6. One virtual instance per user domain | works: plain user names, separate issuers, isolation by construction; one host name per user domain |
+| 7. Browser logins and Entra ID in virtual instances | work; typed LDAP user names need a Login V2 patch; local passwords must be disabled |
 
 ZITADEL fits the NS8 contract only with a webhook service of the
 module on the login path (user creation, names, claims, audiences).
@@ -394,6 +444,6 @@ With one virtual instance per user domain, the single issuer and the
 instance-wide user names are no longer a problem: the price is a host
 name for each user domain.
 
-To do: a browser login and Entra ID in a virtual instance, the
-`ldap_uuid` claim of a federated user in a browser login, instance
-removal.
+To do: instance removal with the user domain, an LDAP sync job
+(deleted, disabled and renamed accounts), keeping the console away from
+the user domain hosts.

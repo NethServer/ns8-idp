@@ -113,10 +113,12 @@ except ApiError as ex:
     if ex.status != 409:
         raise
 
-# Login policy of the organization: passwords and external IdPs
-try:
-    api("POST", "/management/v1/policies/login", {
-        "allowUsernamePassword": True,
+# Login policy of the organization: external IdPs only. Users of the
+# user domain log in through its LDAP IdP: a local ZITADEL password, which
+# users can set in the console, would bypass the user domain (locked or
+# removed accounts, password changes).
+login_policy = {
+        "allowUsernamePassword": False,
         "allowRegister": False,
         "allowExternalIdp": True,
         "forceMfa": False,
@@ -126,10 +128,18 @@ try:
         "allowDomainDiscovery": False,
         "disableLoginWithEmail": True,
         "disableLoginWithPhone": True,
-    }, org_id=org_id)
+}
+try:
+    api("POST", "/management/v1/policies/login", login_policy, org_id=org_id)
 except ApiError as ex:
     if ex.status != 409:
         raise
+    try:
+        api("PUT", "/management/v1/policies/login", login_policy, org_id=org_id)
+    except ApiError as ex:
+        # "No changes" when the policy is already up to date
+        if ex.status != 412 and "No changes" not in ex.body:
+            raise
 
 # Entra ID IdP
 idp_id = zitadel.load_secrets()["domains"][domain].get("entra_idp_id")
