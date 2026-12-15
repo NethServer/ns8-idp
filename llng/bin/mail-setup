@@ -1,0 +1,45 @@
+#!/bin/bash
+#
+# Spike only: OIDC clients for the mail scenario.
+#   roundcube  issues tokens for mail services: "dovecot" is an
+#              additional audience of its tokens
+#   nextcloud  an application whose tokens must not open mailboxes
+#   dovecot    the introspecting client (confidential, no login flow)
+# Password grant is enabled on roundcube and nextcloud for scripted
+# tests only. Secrets: /root/llng-<client>-rp.secret
+#
+
+set -e
+
+secret() {
+    local f=/root/llng-$1-rp.secret
+    [ -f "$f" ] || (umask 077; openssl rand -hex 16 > "$f")
+    cat "$f"
+}
+
+jq -n --arg rc "$(secret roundcube)" --arg nc "$(secret nextcloud)" --arg dc "$(secret dovecot)" '
+def rp($id; $secret; $extra): {
+  oidcRPMetaDataOptionsClientID: $id,
+  oidcRPMetaDataOptionsClientSecret: $secret,
+  oidcRPMetaDataOptionsRedirectUris: ("http://localhost:8765/" + $id),
+  oidcRPMetaDataOptionsBypassConsent: 1,
+  oidcRPMetaDataOptionsAccessTokenJWT: 1,
+  oidcRPMetaDataOptionsIDTokenSignAlg: "RS256",
+  oidcRPMetaDataOptionsIDTokenForceClaims: 1,
+  oidcRPMetaDataOptionsUserIDAttr: "ldap_uuid"
+} + $extra;
+def claims: {email: "mail", name: "cn", preferred_username: "username",
+  given_name: "givenName", family_name: "sn", ldap_uuid: "ldap_uuid"};
+{
+  oidcRPMetaDataOptions: {
+    roundcube: rp("roundcube"; $rc; {oidcRPMetaDataOptionsAllowPasswordGrant: 1,
+      oidcRPMetaDataOptionsAdditionalAudiences: "dovecot"}),
+    nextcloud: rp("nextcloud"; $nc; {oidcRPMetaDataOptionsAllowPasswordGrant: 1}),
+    dovecot: rp("dovecot"; $dc; {oidcRPMetaDataOptionsUserIDAttr: "username"})
+  },
+  oidcRPMetaDataExportedVars: {roundcube: claims, nextcloud: claims, dovecot: claims},
+  oidcRPMetaDataOptionsExtraClaims: {
+    roundcube: {profile: "ldap_uuid"}, nextcloud: {profile: "ldap_uuid"}, dovecot: {profile: "ldap_uuid"}
+  },
+  customPlugins: "NS8::LLNG::Federation NS8::LLNG::Introspection"
+}' | bash /root/llng/bin/llng-merge

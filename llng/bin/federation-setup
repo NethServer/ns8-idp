@@ -1,0 +1,66 @@
+#!/bin/bash
+#
+# Spike only: configure LL::NG for logins with AD passwords or through an
+# external OpenID Connect provider (Entra ID, or the Dex stand-in), with
+# the AD domain as user database in both cases, and load the
+# NS8::LLNG::Federation plugin that creates federated accounts in AD.
+#
+# Usage: federation-setup
+#   environment: OP (configuration key, default "entra"), OP_ISSUER,
+#   OP_CLIENT_ID, OP_CLIENT_SECRET, OP_ID_CLAIM, OP_NAME_CLAIM
+#
+
+set -e
+
+. /root/llng/mock-entra.env
+op=${OP:-entra}
+issuer=${OP_ISSUER:-http://10.88.0.1:5556/dex}
+client_id=${OP_CLIENT_ID:-llng}
+client_secret=${OP_CLIENT_SECRET:-$MOCK_CLIENT_SECRET}
+id_claim=${OP_ID_CLAIM:-sub}
+name_claim=${OP_NAME_CLAIM:-email}
+
+metadata=$(curl -sf "$issuer/.well-known/openid-configuration")
+jwks=$(curl -sf "$(jq -r .jwks_uri <<<"$metadata")")
+
+ad_filter='(&(sAMAccountName=$user)(objectClass=user)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))'
+
+jq -n \
+    --arg op "$op" --arg issuer "$issuer" \
+    --arg metadata "$metadata" --arg jwks "$jwks" \
+    --arg client_id "$client_id" --arg client_secret "$client_secret" \
+    --arg id_claim "$id_claim" --arg name_claim "$name_claim" \
+    --arg svc_password "$(cat /root/llng/llng-svc.secret)" \
+    --arg ad_filter "$ad_filter" \
+    '{
+  authentication: "Choice", userDB: "Same", passwordDB: "Choice",
+  authChoiceModules: {
+    "1_ad": "AD;AD;AD",
+    ("2_" + $op): "OpenIDConnect;AD;Null"
+  },
+  AuthLDAPFilter: $ad_filter, LDAPFilter: $ad_filter,
+  oidcOPMetaDataJSON: { ($op): $metadata },
+  oidcOPMetaDataJWKS: { ($op): $jwks },
+  oidcOPMetaDataOptions: { ($op): {
+    oidcOPMetaDataOptionsConfigurationURI: ($issuer + "/.well-known/openid-configuration"),
+    oidcOPMetaDataOptionsClientID: $client_id,
+    oidcOPMetaDataOptionsClientSecret: $client_secret,
+    oidcOPMetaDataOptionsScope: "openid profile email",
+    oidcOPMetaDataOptionsUserAttribute: $id_claim,
+    oidcOPMetaDataOptionsCheckJWTSignature: 1,
+    oidcOPMetaDataOptionsUseNonce: 1,
+    oidcOPMetaDataOptionsStoreIDToken: 0,
+    oidcOPMetaDataOptionsTokenEndpointAuthMethod: "client_secret_post",
+    oidcOPMetaDataOptionsDisplayName: "Microsoft"
+  }},
+  customPlugins: "NS8::LLNG::Federation",
+  customPluginsParams: {
+    ns8FedLdapUrl: "ldaps://10.110.128.2",
+    ns8FedBindDN: "llng-svc@ad.dp.nethserver.net",
+    ns8FedBindPassword: $svc_password,
+    ns8FedUsersDN: "CN=Users,DC=ad,DC=dp,DC=nethserver,DC=net",
+    ns8FedUpnSuffix: "ad.dp.nethserver.net",
+    ns8FedIdClaim: $id_claim,
+    ns8FedNameClaim: $name_claim
+  }
+}' | bash /root/llng/bin/llng-merge

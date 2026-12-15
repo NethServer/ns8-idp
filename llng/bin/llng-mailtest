@@ -1,0 +1,22 @@
+#!/bin/bash
+#
+# Spike only: get a token for each client by password grant, then
+# introspect it as Dovecot would. Expected: roundcube token active with
+# preferred_username, nextcloud token inactive.
+#
+# Usage: llng-mailtest USER PASSWORD
+#
+
+user=${1:?user} password=${2:?password}
+P=https://idp2.dp.nethserver.net
+dovecot=$(cat /root/llng-dovecot-rp.secret)
+
+for client in roundcube nextcloud; do
+    secret=$(cat /root/llng-$client-rp.secret)
+    at=$(curl -sk -u "$client:$secret" -d grant_type=password --data-urlencode "username=$user" \
+        --data-urlencode "password=$password" --data-urlencode "scope=openid profile email" \
+        "$P/oauth2/token" | jq -r .access_token)
+    echo "$client token aud: $(cut -d. -f2 <<<"$at" | tr '_-' '/+' | base64 -d 2>/dev/null | jq -c .aud)"
+    echo "  introspected by dovecot: $(curl -sk -u "dovecot:$dovecot" --data-urlencode "token=$at" \
+        "$P/oauth2/introspect" | jq -c '{active, aud, client_id, sub, preferred_username}')"
+done

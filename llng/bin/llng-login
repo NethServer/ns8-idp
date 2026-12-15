@@ -1,10 +1,11 @@
 #!/bin/bash
-# usage: llng-login.sh user password  -> prints result of portal form login
+# usage: llng-login USER PASSWORD  -> result of a portal form login
+# (CHOICE=1_ad by default: the Choice module of the AD login)
 P=https://idp2.dp.nethserver.net
 J=$(mktemp -d)/jar
 page=$(curl -sk -c $J -b $J $P/)
 token=$(grep -o 'name="token" value="[^"]*"' <<<"$page" | sed 's/.*value="//;s/"//')
 r=$(curl -sk -c $J -b $J -o /dev/null -w '%{http_code}' -H 'Accept: text/html' \
-  --data-urlencode "user=$1" --data-urlencode "password=$2" ${token:+--data-urlencode "token=$token"} $P/)
+  --data-urlencode "lmAuth=${CHOICE:-1_ad}" --data-urlencode "user=$1" --data-urlencode "password=$2" ${token:+--data-urlencode "token=$token"} $P/)
 id=$(curl -sk -b $J -H 'Accept: application/json' "$P/mysession/?whoami")
 echo "user=$1 post=$r token=${token:+yes} whoami=$id cookie=$(grep -c lemonldap $J)"

@@ -1,0 +1,66 @@
+#!/bin/bash
+#
+# Spike only: scripted federated login (LL::NG portal -> Dex stand-in of
+# Entra ID -> LL::NG), then an authorization code flow for the "test"
+# client. Prints the claims an application would get. Run on the node.
+#
+# Usage: llng-fedlogin EMAIL [PASSWORD]
+#
+
+email=${1:?email of a Dex user}
+. /root/llng/mock-entra.env
+password=${2:-$MOCK_USER_PASSWORD}
+P=https://idp2.dp.nethserver.net
+choice=2_${OP:-entra}
+jar=$(mktemp)
+trap 'rm -f $jar' EXIT
+c() { curl -sk -c "$jar" -b "$jar" "$@"; }
+loc() { grep -i '^location:' | tr -d '\r' | sed 's/^[Ll]ocation: //'; }
+dec() { cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo; }
+
+# 1. Portal: choose the external provider
+token=$(c "$P/" | grep -o 'name="token" value="[^"]*"' | head -1 | sed 's/.*value="//;s/"//')
+url=$(c -D - -o /dev/null -H 'Accept: text/html' --data-urlencode "lmAuth=$choice" \
+    ${token:+--data-urlencode "token=$token"} "$P/" | loc)
+case "$url" in
+http://10.88.0.1:5556/*) ;;
+*) echo "FAIL: no redirect to the provider (got '$url')"; exit 1 ;;
+esac
+
+# 2. Provider: follow to the login form, post the credentials
+while [[ $url != *"/auth/local/login"* && $url == http://10.88.0.1:5556/* ]]; do
+    next=$(c -D - -o /dev/null "$url" | loc)
+    [[ $next == /* ]] && next="http://10.88.0.1:5556$next"
+    [ -z "$next" ] && break
+    url=$next
+done
+url=$(c -D - -o /dev/null --data-urlencode "login=$email" --data-urlencode "password=$password" "$url" | loc)
+while [[ $url == /* || $url == http://10.88.0.1:5556/* ]]; do
+    [[ $url == /* ]] && url="http://10.88.0.1:5556$url"
+    url=$(c -D - -o /dev/null "$url" | loc)
+done
+case "$url" in
+"$P"/*openidconnectcallback*) ;;
+*) echo "FAIL: provider login did not return to LL::NG (got '$url')"; exit 1 ;;
+esac
+
+# 3. LL::NG callback
+out=$(c -D - -o /tmp/llng-fedlogin.html -H 'Accept: text/html' "$url")
+whoami=$(c -H 'Accept: application/json' "$P/mysession/?whoami")
+echo "portal: $(head -1 <<<"$out" | tr -d '\r') whoami=$whoami"
+if ! jq -e '.result | strings' <<<"$whoami" >/dev/null 2>&1; then
+    grep -o 'class="alert[^"]*"[^<]*<[^>]*>[^<]*' /tmp/llng-fedlogin.html | head -2
+    exit 1
+fi
+
+# 4. Authorization code flow for the "test" client
+secret=$(cat /root/llng-test-rp.secret)
+redirect=http://localhost:8765/cb
+code=$(c -D - -o /dev/null -G "$P/oauth2/authorize" --data-urlencode client_id=test \
+    --data-urlencode response_type=code --data-urlencode "redirect_uri=$redirect" \
+    --data-urlencode "scope=openid profile email" --data-urlencode state=s1 \
+    --data-urlencode nonce=n1 | loc | sed -n 's/.*[?&]code=\([^&]*\).*/\1/p')
+r=$(curl -sk -u "test:$secret" -d grant_type=authorization_code --data-urlencode "code=$code" \
+    --data-urlencode "redirect_uri=$redirect" "$P/oauth2/token")
+echo "id_token: $(jq -r .id_token <<<"$r" | dec | jq -c '{sub, preferred_username, ldap_uuid, name, email}')"
+echo "userinfo: $(curl -sk -H "Authorization: Bearer $(jq -r .access_token <<<"$r")" "$P/oauth2/userinfo" | jq -c .)"

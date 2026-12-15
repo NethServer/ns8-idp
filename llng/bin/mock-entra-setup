@@ -1,0 +1,63 @@
+#!/bin/bash
+#
+# Spike only: run Dex as a stand-in for Microsoft Entra ID, so the
+# federated login can be scripted with curl on the node.
+#
+# Dex listens on the Podman bridge (10.88.0.1:5556): the LL::NG
+# container and the node reach it, browsers do not. Secrets are written
+# in /root/llng/mock-entra.env (mode 600).
+#
+# Usage: mock-entra-setup PORTAL_HOST
+#
+
+set -e
+
+portal=${1:?portal host name}
+dir=/root/llng/dex
+env=/root/llng/mock-entra.env
+mkdir -p "$dir"
+
+if [ ! -f "$env" ]; then
+    umask 077
+    {
+        echo "MOCK_CLIENT_SECRET=$(openssl rand -hex 16)"
+        echo "MOCK_USER_PASSWORD=$(openssl rand -base64 12)"
+    } > "$env"
+fi
+. "$env"
+
+hash=$(MOCK_USER_PASSWORD="$MOCK_USER_PASSWORD" python3 -c 'import crypt, os; print(crypt.crypt(os.environ["MOCK_USER_PASSWORD"], crypt.mksalt(crypt.METHOD_BLOWFISH, rounds=1024)))')
+
+cat > "$dir/config.yaml" <<EOF
+issuer: http://10.88.0.1:5556/dex
+storage:
+  type: memory
+web:
+  http: 0.0.0.0:5556
+oauth2:
+  skipApprovalScreen: true
+  passwordConnector: local
+enablePasswordDB: true
+staticClients:
+  - id: llng
+    name: LemonLDAP::NG
+    secret: ${MOCK_CLIENT_SECRET}
+    redirectURIs:
+      - https://${portal}/?openidconnectcallback=1
+staticPasswords:
+  # Like Entra: immutable id (userID, in "sub") and UPN (email)
+  - email: llng.eu2@contoso.example
+    username: Erin Two
+    userID: 6f1b6a2e-1d3c-4f5e-9a7b-2c8d0e4f6a12
+    hash: "${hash}"
+  - email: llng.alice@contoso.example
+    username: Alice Imposter
+    userID: 0a0b0c0d-0000-4000-8000-00000000a11c
+    hash: "${hash}"
+EOF
+chmod 600 "$dir/config.yaml"
+chown 1001:1001 "$dir/config.yaml"   # Dex runs as UID 1001
+
+podman run -d --name mock-entra --replace -p 10.88.0.1:5556:5556 \
+    -v "$dir/config.yaml:/etc/dex/config.yaml:ro,Z" \
+    ghcr.io/dexidp/dex:v2.46.1 dex serve /etc/dex/config.yaml >/dev/null
