@@ -250,6 +250,52 @@ swapping (other modules: samba, openldap, loki, metrics, porthos).
 - The default settings (2 web workers) use more memory: the gunicorn
   worker alone is about 190 MB.
 
+## Licensing
+
+Authentik is open core:
+
+- the code outside `authentik/enterprise/` is MIT;
+- the code under `authentik/enterprise/` is under the Enterprise Edition
+  license (source available): production use needs a subscription
+  counted per user, and copying or distributing it is forbidden. The
+  official image contains both parts; without a license the Enterprise
+  features are off.
+
+**The spike uses no Enterprise feature.** The installation reports
+`"status": "unlicensed"` (`/api/v3/enterprise/license/summary/`), and
+everything configured here is MIT code: LDAP source, OAuth2 provider and
+introspection (`jwt_federation_providers` included), Entra ID OAuth
+source, identification, password, deny and login stages, expression
+policies, scope mappings. Read-only mode applies only to an installed
+license that expired or is exceeded, not to unlicensed installations.
+
+Enterprise features close to the scope of an NS8 IdP:
+
+| Feature | Impact |
+|---|---|
+| Password lockout, Account Lockdown | not needed: passwords are checked by the LDAP bind, so the user domain enforces lockout and disabled accounts |
+| Required actions (e.g. forced password change), password history | the user domain enforces its password policy, but an expired LDAP password cannot be changed in the login flow without Enterprise or custom flows |
+| Microsoft Entra ID provider (sync users to Entra), Source stage | not used: the Entra ID OAuth source (MIT) covers the federation |
+| Enhanced audit log, CSV exports, user expiration and offboarding, access requests, devices and agent | not part of the SSO contract |
+
+Risks:
+
+- **Features move to Enterprise.** Multi-tenancy was an Enterprise
+  preview and was removed in 2026.11 (Enterprise customers are pointed
+  to multi-instance deployments); password lockout, free in Keycloak, is
+  Enterprise. Features we may want later can stay or become paid.
+- **Own images.** Pulling the official image is fine. A rebuilt or
+  patched image must leave out `authentik/enterprise/`, otherwise
+  NethServer would distribute EE code.
+- **Admin UI.** It offers the Enterprise features: an administrator who
+  enables one in production needs a subscription. The module should keep
+  administrators away from the Authentik admin interface anyway.
+- **Support.** Paid support exists only from Authentik Security;
+  Nethesis would support the open source part alone.
+
+For comparison: Keycloak (Apache 2.0) and LemonLDAP::NG (GPL) have no
+paid feature tier.
+
 ## Summary
 
 | Step | Result |
