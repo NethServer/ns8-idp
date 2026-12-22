@@ -33,7 +33,7 @@ buildah run \
     --workingdir=/usr/src/ui \
     --env="NODE_OPTIONS=--openssl-legacy-provider" \
     nodebuilder-idp \
-    sh -c "yarn install && yarn build"
+    sh -c "yarn install --immutable && yarn build"
 
 # Build the Keycloak image, with the NS8 providers built in
 echo "Building the Keycloak image..."
